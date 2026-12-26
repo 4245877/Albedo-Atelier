@@ -109,7 +109,7 @@ export class EligibilityQueries {
         ? request.activeRun
         : toRunRef(repos.printRuns.findActiveByPrinter(printer.id));
 
-    const file = request.file !== undefined ? request.file : readTaskFile(task, resolved.artifact);
+    const file = request.file !== undefined ? request.file : resolved.file;
 
     // The operator's acceptance of a `review` verdict, resolved against the bytes
     // and the analysis as they stand now (a re-upload or a re-analysis lapses it).
@@ -479,17 +479,6 @@ function toRunRef(run: { id: string; state: string } | null): { id: string; stat
 /** Protocol → "can the orchestrator push a file to it?"; unknown protocols answer no. */
 function printerUploadSupported(protocol: string | null): boolean {
   return supportsPrinterUpload(protocol);
-}
-
-/** The on-device file a dispatch would start (task hint first, legacy artifact source second). */
-function readTaskFile(
-  task: PrintTask,
-  artifact: { sha256: string | null; source: string | null } | null
-): string | null {
-  const metaFile = task.metadata.file;
-  if (typeof metaFile === "string" && metaFile.trim()) return metaFile.trim();
-  if (artifact && artifact.sha256 === null && artifact.source) return artifact.source;
-  return null;
 }
 
 /** ETA in whole minutes from the slice/analysis seconds; null when neither is usable. */

@@ -11,6 +11,7 @@ import type {
 import type { ProfileRevision, ProfileSet, SliceVariant } from "../../domain/slicing/types";
 import { openPrintQueueStore } from "../../infra/db/store";
 import { establishClearBed } from "../dispatch/testkit/bed";
+import { PrintQueueService } from "../printQueue/printQueueService";
 import { declareSourceUnits } from "../slicing/testkit/source";
 import {
   SchedulerService,
@@ -440,6 +441,30 @@ test("compatibility: a model with no ready slice is blocked (slice_missing)", ()
   const r = svc.compatibilityMatrix().rows[0].results[0];
   assert.equal(r.verdict, "blocked");
   assert.ok(r.blockers.some((b) => b.code === "slice_missing"));
+  assert.equal(new PrintQueueService(db).getTaskDetail("m1").fileInfo.kind, "model");
+  assert.ok(!svc.dispatchEligibility({ taskId: "m1", printerId: "p1", mode: "manual" })
+    .reasons.some((r) => r.code === "NO_FILE"));
+});
+
+test("device path, legacy metadata and legacy artifact source are recognized without guessing a title", () => {
+  const db = store();
+  const q = new PrintQueueService(db);
+  const svc = makeService(db, [printer("p1")]);
+  const task = q.addTask({ title: "other.gcode" }).task;
+  const onDevice = db.repositories.tasks.update({ ...task, onDeviceFile: "remote/job.gcode" });
+  assert.deepEqual(q.getTaskDetail(task.id).fileInfo, { kind: "device", path: "remote/job.gcode" });
+  assert.equal(q.projectLegacyQueue()[0].file, "remote/job.gcode");
+  const gate = () => svc.dispatchEligibility({ taskId: task.id, printerId: "p1", mode: "manual" });
+  assert.ok(!gate().reasons.some((r) => ["NO_FILE", "SLICE_VARIANT_MISSING"].includes(r.code)));
+  const legacy = db.repositories.tasks.update({ ...onDevice, onDeviceFile: null, metadata: { file: " legacy.gcode " } });
+  assert.equal(q.getTaskDetail(task.id).fileInfo.path, "legacy.gcode");
+  assert.ok(!gate().reasons.some((r) => r.code === "NO_FILE"));
+  const artifact = q.createTask({ title: task.title, file: "old.gcode" }).artifact!;
+  db.repositories.tasks.update({ ...legacy, artifactId: artifact.id, metadata: { file: "  " } });
+  assert.equal(q.getTaskDetail(task.id).fileInfo.path, "old.gcode");
+  db.repositories.artifacts.update({ ...artifact, sha256: "a".repeat(64), source: "blob/storage/key" });
+  assert.equal(q.getTaskDetail(task.id).fileInfo.path, null);
+  assert.ok(gate().reasons.some((r) => r.code === "BAD_FILE_PATH"));
 });
 
 test("compatibility: a quarantined profile set behind a ready slice is blocked", () => {
@@ -511,7 +536,8 @@ test("confirmPlan moves DRAFT → ACTIVE and a repeat is idempotent (no duplicat
 
   // A retried confirmation must not mint a second set of assignments — the
   // request is the same intent, not a new one (§6.2).
-  const again = svc.confirmPlan(draft.plan.id);
+  assert.throws(() => svc.confirmPlan(draft.plan.id, undefined, draft.plan.version), /уже подтверждён/);
+  const again = svc.confirmPlan(draft.plan.id, undefined, confirmed.plan.version);
   assert.equal(again.plan.state, "ACTIVE");
   assert.equal(again.plan.version, confirmed.plan.version, "no second write");
   assert.equal(again.assignments.length, confirmed.assignments.length);
@@ -687,6 +713,107 @@ test("confirmPlan supersedes the previous ACTIVE plan — never two live plans a
   assert.equal(db.repositories.plans.list().filter((p) => p.state === "ACTIVE").length, 1);
 });
 
+test("empty or unverifiable drafts leave ACTIVE intact, including manual-only freezes", () => {
+  const db = store();
+  const q = new PrintQueueService(db);
+  const printers = [printer("p1")];
+  const svc = makeService(db, printers);
+  const first = insertGcodeTask(db, "far");
+  db.repositories.tasks.update({ ...first, notBefore: new Date(NOW.getTime() + 5 * 3600_000).toISOString() });
+  const active = svc.confirmPlan(svc.buildDraftPlan().plan.id);
+  assert.equal(active.assignments.length, 1);
+  printers[0].online = false;
+  printers[0].status = "offline";
+  printers[0].jobsSupported = false;
+  const empty = svc.recomputeRecommendations("manual");
+  assert.equal(empty.assignments.length + empty.frozen.length, 0);
+  assert.equal(empty.canConfirm, false);
+  assert.throws(() => svc.confirmPlan(empty.plan.id, undefined, empty.plan.version), /нет назначений/);
+  const legacy = db.repositories.plans.update({ ...empty.plan, metadata: {
+    unplaced: [{ taskId: "cancelled", title: "Shelf" }], timeline: [{ printerId: "removed" }]
+  } });
+  assert.equal(svc.getPlan(legacy.id).staleness.stale, true);
+  assert.throws(() => svc.confirmPlan(legacy.id, undefined, legacy.version), /устарел/);
+  assert.equal(svc.getPlan(active.plan.id).plan.state, "ACTIVE");
+  assert.deepEqual(db.repositories.assignments.getById(active.assignments[0].assignment.id), active.assignments[0].assignment);
+  printers.push(printer("p2"));
+  q.pinPrinter(first.id, "p1");
+  const manual = q.addTask({ title: "Manual" }).task;
+  q.assignTask(manual.id, "p2");
+  const manualOnly = svc.recomputeRecommendations("manual");
+  assert.equal(manualOnly.frozen.length, 1);
+  assert.equal(manualOnly.assignments.length, 0);
+  assert.equal(manualOnly.canConfirm, false);
+  assert.throws(() => svc.confirmPlan(manualOnly.plan.id), /нет назначений/);
+  assert.equal(svc.getPlan(active.plan.id).plan.state, "ACTIVE");
+});
+
+test("same revision, changed draft version and changed ACTIVE are independently checked", () => {
+  const db = store();
+  const svc = makeService(db, [printer("p1")]);
+  insertGcodeTask(db, "near");
+  const active = svc.confirmPlan(svc.buildDraftPlan().plan.id);
+  const older = svc.recomputeRecommendations("manual");
+  const newer = svc.recomputeRecommendations("manual");
+  assert.equal(newer.plan.revision, older.plan.revision);
+  assert.equal(newer.plan.createdAt, older.plan.createdAt);
+  assert.equal(svc.getPlan(older.plan.id).staleness.stale, true);
+  assert.throws(() => svc.confirmPlan(older.plan.id, undefined, older.plan.version), /устарел/);
+  assert.equal(newer.canConfirm, true, "a real frozen carry is enough");
+  const changed = db.repositories.plans.update({ ...newer.plan, name: "edited" });
+  assert.throws(() => svc.confirmPlan(changed.id, undefined, newer.plan.version), /Версия черновика/);
+  const current = svc.getPlan(active.plan.id).plan;
+  db.repositories.plans.update({ ...current, name: "changed active" });
+  assert.match(svc.getPlan(changed.id).staleness.reason!, /действующий план/);
+  assert.throws(() => svc.confirmPlan(changed.id, undefined, changed.version), /действующий план/);
+  assert.equal(svc.getPlan(active.plan.id).plan.state, "ACTIVE");
+  const fresh = svc.recomputeRecommendations("manual");
+  const wrongBase = db.repositories.plans.update({ ...fresh.plan, basePlanId: older.plan.id });
+  assert.equal(svc.getPlan(wrongBase.id).canConfirm, false);
+  assert.throws(() => svc.confirmPlan(wrongBase.id, undefined, wrongBase.version), /действующий план/);
+});
+
+test("an edit of a proposed assignment cannot bypass the draft version check", () => {
+  const db = store();
+  const svc = makeService(db, [printer("p1"), printer("p2")]);
+  insertGcodeTask(db, "placed");
+  const { plan, assignments } = svc.buildDraftPlan();
+  const { assignment } = assignments[0];
+  db.repositories.assignments.update({ ...assignment, printerId: assignment.printerId === "p1" ? "p2" : "p1" });
+  assert.match(svc.getPlan(plan.id).staleness.reason!, /назначения черновика/);
+  assert.throws(() => svc.confirmPlan(plan.id, undefined, plan.version), /назначения черновика/);
+  assert.equal(svc.getPlan(plan.id).plan.state, "DRAFT");
+});
+
+test("unplaced queue changes and printer changes after viewing reject the same draft at read and confirm", () => {
+  const db = store();
+  const q = new PrintQueueService(db);
+  const printers = [printer("p1"), printer("unused", { jobsSupported: false })];
+  const svc = makeService(db, printers);
+  insertGcodeTask(db, "live");
+  const active = svc.confirmPlan(svc.buildDraftPlan().plan.id);
+  const unplaced = q.addTask({ title: "Shelf.gcode" });
+  const changedAfterView = (change: () => void, reason: RegExp) => {
+    const { plan } = svc.recomputeRecommendations("manual");
+    assert.equal(svc.getPlan(plan.id).canConfirm, true);
+    change();
+    assert.throws(() => svc.confirmPlan(plan.id, undefined, plan.version), reason);
+    const read = svc.getPlan(plan.id);
+    assert.equal(read.canConfirm, false);
+    assert.match(read.staleness.reason!, reason);
+    assert.equal(svc.getPlan(active.plan.id).plan.state, "ACTIVE");
+    assert.equal(db.repositories.assignments.getById(active.assignments[0].assignment.id)?.planId, active.plan.id);
+  };
+  changedAfterView(() => q.pinPrinter(unplaced.task.id, "p1"), /очередь/);
+  changedAfterView(() => q.unpinPrinter(unplaced.task.id), /очередь/);
+  changedAfterView(() => q.reorderTask(unplaced.task.id, 0, unplaced.queueEntry!.version), /очередь/);
+  changedAfterView(() => q.cancelTask(unplaced.task.id), /очередь/);
+  changedAfterView(() => q.addTask({ title: "Cable.gcode" }), /очередь/);
+  changedAfterView(() => printers.pop(), /принтеров/);
+  changedAfterView(() => { printers[0].nozzleMm = 0.6; }, /принтеров/);
+  changedAfterView(() => { printers[0].jobsSupported = false; }, /не принимает задания/);
+});
+
 test("confirmPlan refuses a draft whose task is no longer schedulable (409)", () => {
   const db = store();
   insertGcodeTask(db, "t1");
@@ -700,6 +827,24 @@ test("confirmPlan refuses a draft whose task is no longer schedulable (409)", ()
 });
 
 // ── #5 free-time from telemetry + confirmed assignments ─────────────────────────
+
+test("polling a draft keeps its placements and original ETA while telemetry counts down", () => {
+  const db = store();
+  insertGcodeTask(db, "waiting");
+  const busy = printer("busy", { status: "printing", printingTimeLeftMs: 600_000 });
+  let now = NOW;
+  const svc = makeService(db, [busy], config({ now: () => now }));
+  const draft = svc.buildDraftPlan();
+  assert.ok(draft.canConfirm);
+  for (const elapsed of [8_000, 60_000, 240_000]) {
+    now = new Date(NOW.getTime() + elapsed);
+    busy.telemetryAgeMs = elapsed % 3_000;
+    busy.printingTimeLeftMs = 600_000 - elapsed;
+    assert.deepEqual(svc.getPlan(draft.plan.id), draft);
+  }
+  assert.deepEqual(svc.listPlans(), [draft.plan]);
+  assert.equal(svc.confirmPlan(draft.plan.id, undefined, draft.plan.version).plan.state, "ACTIVE");
+});
 
 test("a printer currently printing pushes the task start past its remaining time", () => {
   const db = store();

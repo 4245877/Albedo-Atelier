@@ -1,4 +1,5 @@
 import { JobError, NotFoundError, ValidationError } from "../../core/errors";
+import { capabilitiesOfProtocol } from "../../infra/printers/capabilities";
 import { ID_PREFIX, newId } from "../../domain/print/ids";
 import { recordAuditEvent } from "../audit";
 import type { PrintQueueStore } from "../../domain/print/repositories";
@@ -60,6 +61,7 @@ export interface CreateProfileSetInput {
 /** One printer's machine-profile coverage — surfaces the "no Ender 3 V3 KE profile" gap. */
 export interface PrinterCoverage {
   printerId: string;
+  jobsSupported: boolean;
   printerName: string;
   model: string | null;
   /** Interchangeability class (config `printerClass`); null when the printer has none. */
@@ -190,8 +192,10 @@ export class ProfileService {
       );
     }
     // A concrete target must exist in the farm — a slice for a phantom printer is meaningless.
-    if (input.printerId && !this.listPrinters().some((p) => p.id === input.printerId)) {
-      throw new NotFoundError(`Принтер «${input.printerId}» не найден в конфигурации фермы`);
+    if (input.printerId) {
+      const printer = this.listPrinters().find((p) => p.id === input.printerId);
+      if (!printer) throw new NotFoundError(`Принтер «${input.printerId}» не найден в конфигурации фермы`);
+      assertPrintTarget(printer);
     }
 
     const findings = this.validate(machine, process, filament, {
@@ -433,6 +437,7 @@ export class ProfileService {
       const active = matches.find((m) => m.status === "active") ?? null;
       return {
         printerId: printer.id,
+        jobsSupported: capabilitiesOfProtocol(printer.protocol).supportsJobs,
         printerName: printer.name,
         model: printer.model,
         printerClass: printer.printerClass ?? null,
@@ -582,6 +587,12 @@ export function setMembersOf(
 export function inheritanceChainOf(rev: ProfileRevision): string[] {
   const chain = rev.metadata?.inheritanceChain;
   return Array.isArray(chain) ? chain.filter((n): n is string => typeof n === "string") : [];
+}
+
+export function assertPrintTarget(printer: SlicerPrinterRef): void {
+  if (!capabilitiesOfProtocol(printer.protocol).supportsJobs) {
+    throw new ValidationError(`Принтер «${printer.name}» подключён только для наблюдения`);
+  }
 }
 
 /** The compatibility {@link SetTarget} view of one farm printer's hardware. */

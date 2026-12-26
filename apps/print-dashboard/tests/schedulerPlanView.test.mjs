@@ -29,6 +29,7 @@ function state(over = {}) {
       plan: {
         id: "plan_1",
         state: "DRAFT",
+        version: 4,
         revision: 2,
         confirmedAt: null
       },
@@ -161,8 +162,9 @@ test("непоставленные задания несут стабильны�
 });
 
 test("панель предлагает пересчёт и ручное подтверждение — и ничего, что запускает печать", () => {
-  const html = planHtml(state());
+  const html = planHtml(state({ canConfirm: true, frozen: [{ assignment: { taskId: "near", planId: "active" } }] }));
   assert.match(html, /Пересчитать рекомендации/);
+  assert.match(html, /data-version="4"/);
   assert.match(html, /Подтвердить план вручную/);
   assert.doesNotMatch(html, /data-sch-action="(start|dispatch|upload)"/, "никаких команд запуска");
   // Пять понятий разделены явно, чтобы «подтверждено» не читалось как «печатает».
@@ -175,4 +177,14 @@ test("устаревший план помечен и до пересчёта п
   );
   assert.match(html, /План устарел/);
   assert.match(html, /более новая рекомендация/);
+  assert.doesNotMatch(html, /data-sch-action="confirm"/);
+});
+
+test("пустое предложение показано отдельно от действующего плана и не допускает подтверждения", () => {
+  const html = planHtml({ ...state({ canConfirm: false }),
+    plans: [{ state: "ACTIVE", revision: 1, confirmedAt: "2026-07-14T10:00:00Z" }] });
+  assert.match(html, /Действующий план[\s\S]*14\.07[\s\S]*Предложение планировщика[\s\S]*28\.07/);
+  assert.match(html, /Нет назначений и допустимых переносов/);
+  assert.doesNotMatch(html, /data-sch-action="confirm"/);
+  assert.match(html, /data-sch-action="recompute-all"/);
 });

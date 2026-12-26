@@ -17,6 +17,7 @@ import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
 import { fmtBytes, fmtDuration } from "../../shared/format.js";
 import { icon } from "../../shared/icons.js";
+import { missingFileHtml } from "../../shared/taskFile.js";
 
 const TASK_STATE = {
   DRAFT: "черновик",
@@ -66,6 +67,7 @@ const STATE_TONE = {
 
 export function taskModalHtml(detail, readiness, { busy = false, error = null } = {}) {
   const t = detail.task;
+  const missing = detail.fileInfo?.kind === "missing" || readiness?.primaryProblem?.code === "NO_FILE";
   return `
     <div class="modal-head"><h2 id="modal-title">${esc(stripExtension(t.title))}</h2></div>
 
@@ -76,13 +78,11 @@ export function taskModalHtml(detail, readiness, { busy = false, error = null } 
       <code class="task-id">${esc(t.id)}</code>
     </div>
 
-    ${readinessHtml(readiness, busy)}
+    ${missing ? missingFileHtml() : readinessHtml(readiness, busy)}
     ${error ? `<div class="form-error">${esc(error)}</div>` : ""}
 
     <ol class="task-chain">
-      ${fileStep(detail)}
-      ${analysisStep(detail)}
-      ${sliceStep(detail)}
+      ${missing ? "" : fileStep(detail) + analysisStep(detail) + sliceStep(detail)}
       ${queueStep(detail)}
       ${assignmentStep(detail)}
       ${deliveryStep(detail)}
@@ -149,14 +149,14 @@ function kv(key, value) {
 function fileStep(d) {
   const a = d.artifact;
   const src = d.sourceArtifact;
-  if (!a) return step("Файл", "нет файла", [], "error");
+  if (!a) return step("Файл", d.fileInfo?.path || "нет сведений о файле", [], "warn");
   return step(
     "Файл",
     a.name,
     [
       kv("Размер", fmtBytes(a.sizeBytes)),
       kv("Контрольная сумма", a.sha256 ? `${a.sha256.slice(0, 16)}…` : null),
-      kv("Путь на устройстве", d.task.onDeviceFile),
+      kv("Путь на устройстве", d.fileInfo?.path),
       src ? kv("Исходная модель", src.name) : ""
     ],
     "ok"
@@ -164,7 +164,7 @@ function fileStep(d) {
 }
 
 function analysisStep(d) {
-  const latest = (d.analyses || [])[d.analyses.length - 1];
+  const latest = d.analyses?.at(-1);
   if (!latest) return step("Анализ", "не выполнялся", [], "warn");
   const tone = latest.state === "ready" ? (latest.verdict === "schedulable" ? "ok" : "warn") : "error";
   return step(
@@ -185,9 +185,9 @@ function analysisStep(d) {
 function sliceStep(d) {
   const variants = d.sliceVariants || [];
   if (!variants.length) {
-    // Не ошибка: загруженный G-code печатается без слайсинга, и звено честно
-    // говорит именно это, а не «слайсинга нет».
-    return step("Слайсинг", "не требовался — файл уже исполнимый", [], "mute");
+    if (d.fileInfo?.kind === "model") return step("Слайсинг", "Модель ещё не нарезана", [], "warn");
+    if (d.fileInfo?.kind === "executable") return step("Слайсинг", "Готовый G-code, нарезка не требуется", [], "mute");
+    return "";
   }
   const last = variants[variants.length - 1];
   return step(

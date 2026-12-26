@@ -68,7 +68,7 @@ function normClass(value) {
  * — данные сервера; здесь только сопоставление с выбранным принтером.
  */
 export function recipesFor(sets, printer) {
-  if (!printer) return [];
+  if (!printer?.jobsSupported) return [];
   const cls = normClass(printer.printerClass);
   return (sets || []).filter(
     (s) =>
@@ -83,7 +83,7 @@ export function recipesFor(sets, printer) {
  * без рецепта нарезать нечем, и это надо сказать до клика, а не после.
  */
 export function printerChoices(coverage, sets, kind) {
-  return (coverage || []).map((p) => {
+  return (coverage || []).filter((p) => p.jobsSupported === true).map((p) => {
     const recipes = kind === "model" ? recipesFor(sets, p).length : null;
     return {
       printerId: p.printerId,
@@ -133,7 +133,7 @@ export function resolveFlow(selection, data) {
   const item = (data.items || []).find((it) => it.artifact && it.artifact.id === sel.artifactId) || null;
   const kind = fileKind(item);
   const hold = item ? fileHold(item) : null;
-  const printer = (data.coverage || []).find((p) => p.printerId === sel.printerId) || null;
+  const printer = (data.coverage || []).find((p) => p.jobsSupported && p.printerId === sel.printerId) || null;
   const recipes = kind === "model" ? recipesFor(data.sets, printer) : [];
   const set = recipes.find((s) => s.id === sel.setId) || null;
   // Только нарезка, запущенная на этом пути. Старый вариант того же файла

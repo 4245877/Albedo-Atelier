@@ -1,4 +1,5 @@
 import { NotFoundError } from "../../core/errors";
+import { taskFileInfo } from "../../domain/print/taskFile";
 import type {
   Artifact,
   ArtifactAnalysis,
@@ -30,6 +31,7 @@ import { toLegacyQueue, type QueueProjectionRow } from "./projection";
  */
 export interface TaskDetail {
   task: PrintTask;
+  fileInfo: ReturnType<typeof taskFileInfo>;
   artifact: Artifact | null;
   analyses: ArtifactAnalysis[];
   queueEntry: QueueEntry | null;
@@ -105,7 +107,7 @@ export class QueueQueries {
       // confirmed" — two situations the task state alone reports identically
       // (DISPATCHING) and which need opposite things from the operator.
       const run = repos.printRuns.findActiveByTask(task.id);
-      return { entry, task, artifact, analysis, assignment, run };
+      return { entry, task, artifact, analysis, assignment, run, fileInfo: taskFileInfo(task, artifact, analysis) };
     });
   }
 
@@ -122,10 +124,13 @@ export class QueueQueries {
     // The printers this task has actually been placed on — the only ones whose
     // pending interventions are part of *its* story.
     const printerIds = [...new Set(assignments.map((a) => a.printerId))];
+    const artifact = task.artifactId ? repos.artifacts.getById(task.artifactId) : null;
+    const analyses = artifact ? repos.artifactAnalyses.listByArtifact(artifact.id) : [];
     return {
       task,
-      artifact: task.artifactId ? repos.artifacts.getById(task.artifactId) : null,
-      analyses: task.artifactId ? repos.artifactAnalyses.listByArtifact(task.artifactId) : [],
+      artifact,
+      analyses,
+      fileInfo: taskFileInfo(task, artifact, analyses.at(-1) ?? null),
       queueEntry: repos.queue.findByTaskId(id),
       assignments,
       dispatchAttempts: assignments.flatMap((a) => repos.dispatchAttempts.listByAssignment(a.id)),

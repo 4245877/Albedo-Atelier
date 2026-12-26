@@ -1,4 +1,5 @@
 import type { QueueJob, QueueJobStatus } from "../../domain/dashboard/types";
+import { resolveDispatchFile, type taskFileInfo } from "../../domain/print/taskFile";
 import type {
   Artifact,
   ArtifactAnalysis,
@@ -23,6 +24,7 @@ import type {
 
 /** One open queue row: the entry, its task, and the task's artifact when it has one. */
 export interface QueueProjectionRow {
+  fileInfo?: ReturnType<typeof taskFileInfo>;
   entry: QueueEntry;
   task: PrintTask;
   artifact: Artifact | null;
@@ -130,7 +132,7 @@ export function toLegacyQueueJob(row: QueueProjectionRow): QueueJob {
   const binding = row.assignment?.binding ?? null;
   const run = row.run ?? null;
   const status = toStatus(task, entry, run);
-  const file = artifact?.source ?? metaString(task, "file");
+  const file = resolveDispatchFile(task, artifact);
 
   // Precedence is most-specific-first, and every source is a *fact* rather than a
   // guess: the assignment binding (what the slice was built for) beats the

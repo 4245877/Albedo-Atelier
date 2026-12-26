@@ -11,6 +11,7 @@
 
 import { esc } from "../../util.js";
 import { icon } from "../../shared/icons.js";
+import { missingFileHtml } from "../../shared/taskFile.js";
 
 /* Состояния задачи → человеческая подпись и цвет. Совпадает с LaunchState на
    backend; неизвестное состояние показываем как есть, а не прячем.
@@ -307,10 +308,11 @@ function selectionNoteHtml(preview, candidate, ui) {
    только отрисовка. Остальные строки никуда не делись: они в «Технических
    подробностях». */
 function blockedBlock(preview, candidate) {
-  if (!candidate) {
+  if (preview.primaryProblem?.code === "NO_FILE") return missingFileHtml();
+  if (!candidate && !preview.primaryProblem) {
     return `<p class="launch-reason is-blocked">Нет принтера, готового принять это задание.</p>`;
   }
-  if (candidate.eligible) return "";
+  if (candidate?.eligible) return "";
   // Запасной вариант — на случай ответа без primaryProblem (старый backend или
   // кандидат, для которого сервер его не считал): показываем действие первого
   // блокера, как было раньше. Причина по-прежнему одна, просто выбрана хуже.

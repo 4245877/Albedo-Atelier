@@ -1,4 +1,4 @@
-import { JobError, NotFoundError } from "../../core/errors";
+import { type AppErrorDetails, JobError, NotFoundError } from "../../core/errors";
 import { DEFAULT_OPERATION_MINUTES, OPERATION_LABELS } from "../../domain/operations/states";
 import { assignmentHolds } from "../../domain/print/assignmentAuthority";
 import { ID_PREFIX, newId } from "../../domain/print/ids";
@@ -14,7 +14,6 @@ import {
   type Plan,
   type PrintTask
 } from "../../domain/print/types";
-import { profileRevisionsIntact, resolveTaskBinding } from "../dispatch/binding";
 import type { CompatibilityResult } from "../../domain/scheduling/compatibility";
 import {
   buildPlan,
@@ -22,8 +21,10 @@ import {
   type PlannerTaskInput
 } from "../../domain/scheduling/planner";
 import type { PrinterRelease } from "../../domain/scheduling/release";
+import { bindingMatchesTask, profileRevisionsIntact, resolveTaskBinding } from "../dispatch/binding";
 import type { SchedulerContext } from "./context";
 import type { EvidenceResolver } from "./evidence";
+import { changedPlanInput, planInputs } from "./planInputs";
 import {
   buildTimeline,
   etaConfidenceOf,
@@ -43,7 +44,6 @@ import type {
   PlanDetail,
   PlanExplanation,
   PlannedManualOperation,
-  PlanStaleness,
   PrinterTimeline,
   SchedulerPrinterRef,
   TimelineSegment,
@@ -106,7 +106,7 @@ export class PlanningService {
       this.createDraft({
         name: options.name ?? null,
         window: options.window ?? null,
-        base: null,
+        base: this.listPlans().find((p) => p.state === "ACTIVE") ?? null,
         trigger: options.trigger ?? "manual"
       })
     );
@@ -179,63 +179,24 @@ export class PlanningService {
   confirmPlan(planId: string, actor?: string, expectedVersion?: number): PlanDetail {
     return this.store.transaction(() => {
       const plan = this.requirePlan(planId);
+      if (plan.state !== "DRAFT" && plan.state !== "ACTIVE") {
+        throw new JobError(`План устарел (состояние «${plan.state}»). Пересчитайте рекомендации.`);
+      }
+      if (expectedVersion !== undefined && plan.version !== expectedVersion) {
+        throw new JobError(plan.state === "ACTIVE"
+          ? "План уже подтверждён. Обновите данные."
+          : "Версия черновика изменилась. Пересчитайте рекомендации.");
+      }
       // Idempotent: re-confirming the plan that is already live is a no-op, not a
       // second set of assignments (§6.2 "не создавай дубликаты при повторном
       // подтверждении"). A retried request must never re-enter the write path.
       if (plan.state === "ACTIVE") return this.buildPlanDetail(plan);
-      if (plan.state !== "DRAFT") {
-        throw new JobError(`Подтвердить можно только черновик; план «${planId}» — «${plan.state}»`);
+      const check = this.checkPlan(plan, this.assignmentsOf(plan.id));
+      if (check.staleness.stale) {
+        throw new JobError(`План устарел. ${check.staleness.reason}. Пересчитайте рекомендации.`, check.details);
       }
-      if (expectedVersion !== undefined && plan.version !== expectedVersion) {
-        throw new JobError(
-          `План «${planId}» изменился (версия ${plan.version} ≠ ожидаемой ${expectedVersion}) — обновите черновик`
-        );
-      }
-
-      // Re-check that every placed task is still schedulable; a task cancelled/held
-      // since the draft was built makes the plan unexecutable.
-      const stale = this.staleAssignments(plan.id);
-      if (stale.length > 0) {
-        throw new JobError(
-          `План устарел: задания больше не готовы к планированию (${stale
-            .map((s) => s.title)
-            .join(", ")}) — пересчитайте черновик`,
-          { staleTasks: stale }
-        );
-      }
-
-      // The executability re-check: slice variants, artifact hashes, profile
-      // revisions and printer availability, per placed assignment. A confirmed
-      // plan is executed verbatim later, so anything unverifiable now must refuse
-      // here rather than surface as a mystery blocker at start time.
-      const problems = this.executabilityProblems(plan.id);
-      if (problems.length > 0) {
-        throw new JobError(
-          `План нельзя подтвердить: ${problems.map((p) => `${p.title} — ${p.reason}`).join("; ")}`,
-          { unexecutable: problems }
-        );
-      }
-
-      // A proposal withdrawn since the draft was built (its task was placed by
-      // hand, edited, re-sliced) makes the draft an answer to a question that has
-      // changed: recompute it rather than confirm the part that still stands.
-      const withdrawn = this.assignmentsOf(plan.id).filter((a) => a.state === "PROPOSED" && a.invalidatedAt !== null);
-      if (withdrawn.length > 0) {
-        throw new JobError(
-          `План устарел: часть предложений снята (${withdrawn
-            .map((a) => this.store.repositories.tasks.getById(a.taskId)?.title ?? a.taskId)
-            .join(", ")}) — пересчитайте черновик`,
-          { withdrawn: withdrawn.map((a) => ({ assignmentId: a.id, taskId: a.taskId, reason: a.invalidatedReason })) }
-        );
-      }
-
-      // The near-term work this draft deliberately did NOT re-plan (HIGH-14).
-      const frozen = this.frozenToCarry(plan);
-      if (frozen.problems.length > 0) {
-        throw new JobError(
-          `План устарел: ${frozen.problems.map((p) => `${p.title} — ${p.reason}`).join("; ")} — пересчитайте черновик`,
-          { frozenProblems: frozen.problems }
-        );
+      if (!check.canConfirm) {
+        throw new JobError("В черновике нет назначений и допустимых переносов. Пересчитайте рекомендации.");
       }
 
       assertTransition("план", PLAN_TRANSITIONS, plan.state, "ACTIVE");
@@ -247,7 +208,7 @@ export class PlanningService {
       // draft only left them out of its pool so it would not move them. Cancelling
       // them with their old plan (as this did) dropped the operator's nearest
       // confirmed jobs out of every plan at the moment a recalculation was accepted.
-      for (const a of frozen.carry) {
+      for (const a of check.carry) {
         this.store.repositories.assignments.update({ ...a, planId: plan.id, updatedAt: iso });
         this.ctx.recordAudit({
           entityType: "assignment",
@@ -257,7 +218,7 @@ export class PlanningService {
           detail: { fromPlanId: a.planId, toPlanId: plan.id, taskId: a.taskId, printerId: a.printerId }
         });
       }
-      const carriedIds = new Set(frozen.carry.map((a) => a.id));
+      const carriedIds = new Set(check.carry.map((a) => a.id));
 
       // Supersede the currently-confirmed plan, if any, before this one goes ACTIVE
       // (also what the single-ACTIVE storage guard requires). What it still holds
@@ -338,19 +299,20 @@ export class PlanningService {
    * telemetry, device file) — those legitimately change between confirmation and
    * dispatch and are re-checked by `DispatchEligibility` at start time.
    */
-  private executabilityProblems(planId: string): { taskId: string; title: string; reason: string }[] {
+  private executabilityProblems(assignments: Assignment[], refs: SchedulerPrinterRef[]) {
     const repos = this.store.repositories;
-    const printers = new Map(this.ctx.listPrinters().map((p) => [p.id, p]));
+    const printers = new Set(refs.filter((p) => p.jobsSupported !== false).map((p) => p.id));
     const problems: { taskId: string; title: string; reason: string }[] = [];
 
-    for (const assignment of this.assignmentsOf(planId)) {
-      if (assignment.state === "CANCELLED" || assignment.state === "RELEASED") continue;
+    for (const assignment of assignments) {
       const task = repos.tasks.getById(assignment.taskId);
       if (!task) {
         problems.push({ taskId: assignment.taskId, title: assignment.taskId, reason: "задание исчезло" });
         continue;
       }
-      const reason = this.executabilityProblem(task, assignment.printerId, printers.has(assignment.printerId));
+      const reason = !bindingMatchesTask(assignment.binding, task)
+        ? "изменился файл назначения"
+        : this.executabilityProblem(task, assignment.printerId, printers.has(assignment.printerId));
       if (reason) problems.push({ taskId: task.id, title: task.title, reason });
     }
     return problems;
@@ -363,7 +325,8 @@ export class PlanningService {
     printerKnown: boolean
   ): string | null {
     const repos = this.store.repositories;
-    if (!printerKnown) return `принтер «${printerId}» отключён или отсутствует в конфигурации`;
+    if (!printerKnown) return `принтер «${printerId}» отсутствует или не принимает задания`;
+    if (task.pinnedPrinterId && task.pinnedPrinterId !== printerId) return "изменено закрепление принтера";
 
     // An executable variant must exist: either a ready slice, or an artifact that
     // is already a printable file. A task with neither is a plan that cannot run.
@@ -396,48 +359,11 @@ export class PlanningService {
     return null;
   }
 
-  /**
-   * The frozen placements a draft recorded (`metadata.frozenAssignmentIds`), as
-   * they stand at confirmation: the ones still live are carried onto the new
-   * plan; one finished or cancelled since is simply done; one withdrawn
-   * (invalidated) since leaves its task in no plan at all — that is a draft
-   * built on a state that no longer holds, and confirmation refuses it.
-   */
-  private frozenToCarry(plan: Plan): {
-    carry: Assignment[];
-    problems: { taskId: string; title: string; reason: string }[];
-  } {
-    const repos = this.store.repositories;
-    const ids = Array.isArray(plan.metadata.frozenAssignmentIds)
-      ? plan.metadata.frozenAssignmentIds.filter((id): id is string => typeof id === "string")
-      : [];
-    const carry: Assignment[] = [];
-    const problems: { taskId: string; title: string; reason: string }[] = [];
-    for (const id of ids) {
-      const a = repos.assignments.getById(id);
-      // A manual placement belongs to no plan and needs no carrying.
-      if (!a || a.planId === plan.id || a.planId === null) continue;
-      if (a.state === "CANCELLED" || a.state === "RELEASED") continue;
-      if (a.state === "PROPOSED" && a.invalidatedAt !== null) {
-        problems.push({
-          taskId: a.taskId,
-          title: repos.tasks.getById(a.taskId)?.title ?? a.taskId,
-          reason: `ближайшее подтверждённое назначение снято${a.invalidatedReason ? ` (${a.invalidatedReason})` : ""}`
-        });
-        continue;
-      }
-      carry.push(a);
-    }
-    return { carry, problems };
-  }
-
-  /** Placed tasks in a plan that are no longer schedulable (title + id), for a confirm-time check. */
-  private staleAssignments(planId: string): { taskId: string; title: string }[] {
+  private staleAssignments(assignments: Assignment[]): { taskId: string; title: string }[] {
     const schedulable = new Set(this.evidence.schedulableTasks().map((t) => t.id));
     const stale: { taskId: string; title: string }[] = [];
     const seen = new Set<string>();
-    for (const a of this.assignmentsOf(planId)) {
-      if (a.state === "CANCELLED" || a.state === "RELEASED") continue;
+    for (const a of assignments) {
       if (seen.has(a.taskId) || schedulable.has(a.taskId)) continue;
       seen.add(a.taskId);
       const task = this.store.repositories.tasks.getById(a.taskId);
@@ -493,7 +419,7 @@ export class PlanningService {
     // frozen horizon, are NOT re-planned: they hold their printer and their task
     // is taken out of the pool. Confirmed work further out is released back into
     // the pool, which is exactly what makes the horizon *rolling*.
-    const { frozen, released } = this.partitionConfirmed(now, frozenUntil);
+    const { frozen, released } = this.partitionConfirmed(frozenUntil);
     const frozenTaskIds = new Set(frozen.map((a) => a.taskId));
 
     const tasks = this.evidence.schedulableTasks().filter((t) => !frozenTaskIds.has(t.id));
@@ -589,20 +515,27 @@ export class PlanningService {
       hint: u.hint
     }));
 
+    // Marking ACTIVE as superseded by a recommendation bumps its version.
+    // Record the resulting version, all within the same draft transaction.
+    const id = newId(ID_PREFIX.plan);
+    this.supersedeOtherDrafts(id);
+    const active = this.listPlans().find((p) => p.state === "ACTIVE") ?? null;
+    const proposals = planResult.assignments.map(() => ({ id: newId(ID_PREFIX.assignment), version: 1 }));
     const plan: Plan = {
-      id: newId(ID_PREFIX.plan),
+      id,
       name: input.name,
       window: input.window,
       state: "DRAFT",
       revision,
-      basePlanId: input.base?.id ?? null,
+      basePlanId: active?.id ?? input.base?.id ?? null,
       confirmedAt: null,
       confirmedBy: null,
       createdAt: iso,
       updatedAt: iso,
       version: 1,
       metadata: {
-        unplaced: unplaced as unknown as Metadata[keyof Metadata],
+        inputs: planInputs(this.ctx, printers, active, { frozen, released }, proposals),
+        unplaced,
         generatedAt: iso,
         trigger: input.trigger,
         frozenUntil: frozen.length > 0 ? new Date(frozenUntil).toISOString() : null,
@@ -637,7 +570,7 @@ export class PlanningService {
       }
     });
 
-    for (const a of planResult.assignments) {
+    for (const [index, a] of planResult.assignments.entries()) {
       const result = (compat.get(a.taskId) ?? []).find((r) => r.printerId === a.printerId);
       const printerRef = printers.find((p) => p.id === a.printerId) ?? null;
       const placedTaskForOps = tasks.find((t) => t.id === a.taskId) ?? null;
@@ -676,7 +609,7 @@ export class PlanningService {
         ? resolveTaskBinding(this.store.repositories, placedTask)
         : null;
       const assignment: Assignment = {
-        id: newId(ID_PREFIX.assignment),
+        ...proposals[index],
         taskId: a.taskId,
         printerId: a.printerId,
         planId: plan.id,
@@ -695,7 +628,6 @@ export class PlanningService {
         invalidatedReason: null,
         createdAt: iso,
         updatedAt: iso,
-        version: 1,
         legacyRef: null,
         metadata: { explanation }
       };
@@ -708,12 +640,6 @@ export class PlanningService {
         detail: { taskId: a.taskId, printerId: a.printerId, planId: plan.id }
       });
     }
-
-    // A fresh draft supersedes every other outstanding DRAFT, so repeated or
-    // parallel builds cannot leave a pile of orphan drafts competing to be "the
-    // plan". Confirmed (ACTIVE) plans are left untouched — only confirm supersedes
-    // those.
-    this.supersedeOtherDrafts(plan.id);
 
     return this.buildPlanDetail(plan);
   }
@@ -760,16 +686,13 @@ export class PlanningService {
    * Released: still-`PROPOSED` placements starting beyond the horizon. They go
    * back into the pool, which is what makes the horizon roll.
    */
-  private partitionConfirmed(
-    nowMs: number,
-    frozenUntilMs: number
-  ): { frozen: Assignment[]; released: Assignment[] } {
+  private partitionConfirmed(frozenUntilMs: number): { frozen: Assignment[]; released: Assignment[] } {
     const frozen: Assignment[] = [];
     const released: Assignment[] = [];
     for (const plan of this.store.repositories.plans.list()) {
       if (plan.state !== "ACTIVE") continue;
       for (const a of this.assignmentsOf(plan.id)) {
-        if (a.state !== "PROPOSED" && a.state !== "RESERVED" && a.state !== "ACTIVE") continue;
+        if (!assignmentHolds(a, plan.state)) continue;
         if (a.state !== "PROPOSED") {
           frozen.push(a); // already reserved/running — never re-planned
           continue;
@@ -792,7 +715,6 @@ export class PlanningService {
     const byId = (x: Assignment, y: Assignment): number => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
     frozen.sort(byId);
     released.sort(byId);
-    void nowMs;
     return { frozen, released };
   }
 
@@ -937,51 +859,97 @@ export class PlanningService {
       });
     }
 
+    const { staleness, canConfirm } = this.checkPlan(plan, assignments.map((a) => a.assignment));
     return {
       plan,
       assignments,
       unplaced: readUnplaced(plan.metadata),
       frozen,
       timeline: readTimeline(plan.metadata),
-      staleness: this.stalenessOf(plan),
+      staleness,
+      canConfirm,
       generatedAt: readString(plan.metadata.generatedAt) ?? plan.createdAt,
       frozenUntil: readString(plan.metadata.frozenUntil)
     };
   }
 
-  /**
-   * Whether this plan's recommendation has been overtaken.
-   *
-   * Two sources, both explicit: a `stale` marker written when the plan was
-   * superseded, and the live existence of a newer revision. The second matters
-   * for a *confirmed* plan — it stays ACTIVE and executable (a draft does not
-   * cancel it), but the operator must be able to see that a newer recommendation
-   * disagrees with it.
-   */
-  private stalenessOf(plan: Plan): PlanStaleness {
+  /** Shared by the detail view and the transaction replacing ACTIVE. */
+  private checkPlan(plan: Plan, assignments: Assignment[]) {
+    const stale = (reason: string, by: string | null = null, details?: AppErrorDetails) => ({
+      staleness: { stale: true, reason, supersededByPlanId: by },
+      details,
+      carry: [] as Assignment[],
+      canConfirm: false
+    });
+    const current = (carry: Assignment[]) => ({
+      staleness: { stale: false, reason: null, supersededByPlanId: null },
+      details: undefined,
+      carry,
+      canConfirm: plan.state === "DRAFT" && (assignments.length > 0 || carry.length > 0)
+    });
     const marker = plan.metadata.stale;
     if (marker && typeof marker === "object" && !Array.isArray(marker)) {
       const m = marker as Record<string, unknown>;
-      return {
-        stale: true,
-        reason: typeof m.reason === "string" ? m.reason : "план устарел",
-        supersededByPlanId: typeof m.by === "string" ? m.by : null
-      };
+      return stale(readString(m.reason) ?? "план устарел", readString(m.by));
+    }
+    if (marker === true || plan.metadata.staleSince || plan.metadata.staleReason) {
+      return stale(readString(plan.metadata.staleReason) ?? "план устарел");
     }
     if (plan.state === "CANCELLED" || plan.state === "COMPLETED") {
-      return { stale: true, reason: `план в состоянии «${plan.state}»`, supersededByPlanId: null };
+      return stale(`план в состоянии «${plan.state}»`);
     }
-    const newer = this.store.repositories.plans
-      .list()
-      .find((p) => p.id !== plan.id && p.state === "DRAFT" && p.revision > plan.revision);
-    if (newer) {
-      return {
-        stale: true,
-        reason: `есть более новая рекомендация (ревизия ${newer.revision})`,
-        supersededByPlanId: newer.id
-      };
+
+    const plans = this.store.repositories.plans.list();
+    // Creation cancels every other draft. Two surviving drafts are ambiguous
+    // even when they have identical revision numbers and timestamps.
+    const other = plans.find((p) => p.id !== plan.id && p.state === "DRAFT");
+    if (other) return stale("есть другое предложение", other.id);
+    if (plan.state !== "DRAFT") return current([]);
+
+    const active = plans.find((p) => p.state === "ACTIVE") ?? null;
+    if (active && active.id !== plan.basePlanId) return stale("изменился действующий план");
+    const withdrawn = assignments.filter((a) => a.state !== "PROPOSED" || a.invalidatedAt !== null);
+    if (withdrawn.length) {
+      const titles = withdrawn.map((a) => this.store.repositories.tasks.getById(a.taskId)?.title ?? a.taskId);
+      return stale(`часть предложений снята (${titles.join(", ")})`, null, {
+        withdrawn: withdrawn.map((a) => ({ assignmentId: a.id, taskId: a.taskId, reason: a.invalidatedReason }))
+      });
     }
-    return { stale: false, reason: null, supersededByPlanId: null };
+    const now = this.ctx.config.now().getTime();
+    const placements = this.partitionConfirmed(now + this.frozenHorizonS() * 1000);
+    const frozenIds = readStringArray(plan.metadata.frozenAssignmentIds);
+    const frozenNow = new Set(placements.frozen.map((a) => a.id));
+    const lost = frozenIds.filter((id) => !frozenNow.has(id));
+    if (lost.length) {
+      const reason = "ближайшее подтверждённое назначение снято или изменено";
+      const frozenProblems = lost.map((id) => {
+        const a = this.store.repositories.assignments.getById(id);
+        const taskId = a?.taskId ?? id;
+        const title = this.store.repositories.tasks.getById(taskId)?.title ?? taskId;
+        return { taskId, title, reason: a?.invalidatedReason ?? reason };
+      });
+      return stale(reason, null, { frozenProblems });
+    }
+    if (frozenNow.size !== frozenIds.length) return stale("изменился состав замороженных назначений");
+    // An operator's manual placement stays where it is. Only live positions
+    // belonging to this specific ACTIVE plan can count as a carry-over.
+    const carry = placements.frozen.filter((a) => a.planId !== null && a.planId === active?.id);
+    const proposed = [...assignments, ...carry.filter((a) => a.state === "PROPOSED")];
+    const invalid = this.staleAssignments(proposed);
+    if (invalid.length) {
+      const titles = invalid.map((t) => t.title).join(", ");
+      return stale(`задания больше не готовы к планированию (${titles})`, null, { staleTasks: invalid });
+    }
+
+    const printers = this.ctx.listPrinters();
+    const problems = this.executabilityProblems(proposed, printers);
+    if (problems.length) {
+      const reason = problems.map((p) => `${p.title} — ${p.reason}`).join(". ");
+      return stale(`План нельзя подтвердить. ${reason}`, null, { unexecutable: problems });
+    }
+    const inputs = planInputs(this.ctx, printers, active, placements, assignments);
+    const changed = changedPlanInput(plan.metadata.inputs, inputs);
+    return changed ? stale(changed) : current(carry);
   }
 
   /** Stamps a plan as superseded by `byPlanId` (a marker, not a state change). */

@@ -161,7 +161,7 @@ export function printerStepHtml(vm, current) {
   }
   const choices = printerChoices(vm.data.coverage, vm.data.sets, flow.kind);
   if (choices.length === 0) {
-    return `<div class="slice-empty">Принтеров в ферме нет — добавьте их в разделе <button type="button" class="np-link" data-goto="hardware">«Оборудование»</button>.</div>`;
+    return `<div class="slice-empty">Нет принтеров с поддержкой печати. Откройте раздел <button type="button" class="np-link" data-goto="hardware">«Оборудование»</button>.</div>`;
   }
   const live = new Map((vm.data.live || []).map((view) => [view.id, view]));
   const rows = choices

@@ -5,6 +5,8 @@ import {
   ValidationError
 } from "../../core/errors";
 import { ID_PREFIX, newId } from "../../domain/print/ids";
+import { NO_FILE_MESSAGE } from "../../domain/print/taskFile";
+import { requireCapability } from "../../infra/printers/capabilities";
 import type { PrintQueueStore } from "../../domain/print/repositories";
 import {
   ASSIGNMENT_TRANSITIONS,
@@ -296,7 +298,10 @@ export class DispatchService {
     // A reservation's expected path is authoritative: the plan/operator confirmed
     // THAT file, so a task edited afterwards cannot redirect the start elsewhere.
     const file = reservation?.binding.expectedRemotePath ?? resolveDispatchFile(task, artifact);
-    if (!file) throw new JobError(`У задания «${task.title}» не задан файл для запуска`);
+    if (!file) {
+      const message = artifact ? "Не задан путь файла на принтере" : NO_FILE_MESSAGE;
+      throw new JobError(message, { blockers: [{ code: artifact ? REASON.BAD_FILE_PATH : REASON.NO_FILE, message }] });
+    }
 
     // The printer is resolved BEFORE the path is validated, and this order is
     // load-bearing: what counts as a startable file is a property of the target
@@ -307,6 +312,7 @@ export class DispatchService {
     // printer) would list it as `printable: true` while every start path threw
     // "не похож на файл печати".
     const printer = this.resolveTargetPrinter(task, reservation);
+    requireCapability(printer, "supportsJobs");
     const target = normalizeStartablePath(file, printer);
     // What we expect to SEE on the device — which is not always the artifact.
     //

@@ -247,9 +247,9 @@ test("a task re-pinned away from its confirmed assignment refuses instead of swi
     h.dispatch.dispatch({ taskId, mode: "manual" }),
     (e: unknown) =>
       e instanceof JobError &&
-      /расхождение назначения/.test(e.message) &&
-      (e.details as { blockers?: { code: string }[] }).blockers?.[0]?.code ===
-        REASON.ASSIGNMENT_PRINTER_MISMATCH
+      [REASON.ASSIGNMENT_STALE, REASON.ASSIGNMENT_PRINTER_MISMATCH].every((code) =>
+        (e.details as { blockers: { code: string }[] }).blockers.some((b) => b.code === code)
+      )
   );
   assert.equal(h.startCalls.length, 0, "no printer was silently substituted");
 });

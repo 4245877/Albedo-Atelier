@@ -18,7 +18,7 @@ import {
 import { OPERATION_LABELS } from "../../domain/operations/states";
 import { resolveBedOccupancy } from "../../domain/print/bedOccupancy";
 import { OPEN_OPERATION_STATES } from "../../domain/operations/types";
-import { executableKindOf } from "../../domain/print/executable";
+import { taskFileInfo } from "../../domain/print/taskFile";
 import { readModelScale, resolveSliceScale, type ResolvedModelScale } from "../../domain/print/modelScale";
 import { evaluateSliceScale, readPinnedSliceScale, type SliceScaleStatus } from "../../domain/slicing/sliceScaleProvenance";
 import { verifySlicedScale } from "../../domain/slicing/scaleVerification";
@@ -34,6 +34,7 @@ import type { CompatibilityMatrix, SchedulerPrinterRef } from "./types";
 /** What {@link EvidenceResolver.resolveEvidence} assembles for one (task, printer). */
 export interface ResolvedEvidence {
   taskInput: CompatibilityTaskInput;
+  file: string | null;
   evidence: CompatibilityEvidence;
   buildVolume: Dimensions | null;
   needsSlicing: boolean;
@@ -62,7 +63,7 @@ export class EvidenceResolver {
     const printers = this.ctx.listPrinters();
     const tasks = this.schedulableTasks();
     return {
-      printers: printers.map((p) => ({ id: p.id, name: p.name })),
+      printers: printers.map((p) => ({ id: p.id, name: p.name, jobsSupported: p.jobsSupported !== false })),
       rows: tasks.map((task) => ({
         taskId: task.id,
         title: task.title,
@@ -129,11 +130,8 @@ export class EvidenceResolver {
     // package, and calling it un-sliced source demanded a slice variant that
     // cannot exist for it — every such upload was refused with «нет готового
     // слайса под этот принтер», for a file that needed no slicing at all.
-    const needsSlicing = artifact
-      ? analysis
-        ? executableKindOf(analysis) === null
-        : artifact.kind !== "gcode"
-      : typeof task.metadata.file !== "string" || task.metadata.file.trim() === "";
+    const fileInfo = taskFileInfo(task, artifact, analysis);
+    const needsSlicing = fileInfo.kind === "model";
 
     const variant = this.executableVariantFor(task, printer);
     const profileSet = variant ? repos.profileSets.getById(variant.profileSetId) : null;
@@ -212,6 +210,7 @@ export class EvidenceResolver {
       // a fabricated `false`.
       toolCount,
       amsRequired: toolCount === null ? null : toolCount > 1,
+      missingFile: fileInfo.kind === "missing",
       needsSlicing
     };
 
@@ -238,6 +237,7 @@ export class EvidenceResolver {
 
     return {
       taskInput,
+      file: fileInfo.path,
       evidence,
       buildVolume,
       needsSlicing,

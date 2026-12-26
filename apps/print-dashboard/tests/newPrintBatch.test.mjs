@@ -27,7 +27,7 @@ const GCODE = {
   analysis: ready("schedulable", { detectedFormat: "gcode" }),
   status: { executable: true, next: { kind: "enqueue", explanation: "В очередь" } }
 };
-const K2 = { printerId: "k2", printerName: "Creality K2", model: "Creality K2", printerClass: null };
+const K2 = { printerId: "k2", jobsSupported: true, printerName: "Creality K2", model: "Creality K2", printerClass: null };
 const SETS = [{ id: "set_k2", name: "K2 · PETG", approved: true, validation: "valid", printerId: "k2", printerClass: null, warnings: [] }];
 const out = (id, state = "ready", verdict = "schedulable") => ({
   artifact: { id, name: `${id}.gcode`, kind: "gcode" },

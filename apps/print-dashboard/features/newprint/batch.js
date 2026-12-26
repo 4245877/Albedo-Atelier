@@ -94,7 +94,7 @@ export function resolveBatchFlow(selection, data) {
   const isReady = (it) => fileKind(it) === "model" && !fileHold(it);
   const ready = items.filter(isReady);
   const held = items.filter((it) => !isReady(it));
-  const printer = (data.coverage || []).find((p) => p.printerId === sel.printerId) || null;
+  const printer = (data.coverage || []).find((p) => p.jobsSupported && p.printerId === sel.printerId) || null;
   const recipes = recipesFor(data.sets, printer);
   const set = recipes.find((s) => s.id === sel.setId) || null;
 

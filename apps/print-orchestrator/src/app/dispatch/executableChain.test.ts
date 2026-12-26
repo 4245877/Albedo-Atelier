@@ -510,14 +510,15 @@ test("a manually assigned task is startable by the canonical operation (no dead 
   assert.equal(run.state, "RUNNING");
 });
 
-test("startAssignment uses the assignment's printer even when the task is re-pinned elsewhere", async () => {
+test("startAssignment refuses an assignment withdrawn by a change of pin", async () => {
   const { taskId, assignmentId } = await promoteAssignPrepare();
   // Somebody re-pins the task to the Bambu after the placement was made.
   h.queue.pinPrinter(taskId, "ender-ws");
 
   await assert.rejects(
     h.dispatch.startAssignment(assignmentId),
-    (e: unknown) => e instanceof JobError && /расхождение назначения/.test(e.message)
+    (e: unknown) => e instanceof JobError &&
+      (e.details as { blockers: { code: string }[] }).blockers[0].code === REASON.ASSIGNMENT_STALE
   );
   assert.equal(h.startCalls.length, 0, "no printer was silently substituted");
 });

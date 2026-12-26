@@ -544,11 +544,29 @@ test("a refused approval PERSISTS the refreshed blockers (not rolled back)", () 
   assert.ok(after.blockers.some((b) => b.code === "member_not_active"));
 });
 
+test("a monitoring adapter cannot be targeted, even through a previously approved set", async () => {
+  const setId = await approvedSet();
+  const artifactId = await uploadModel();
+  const target = PRINTERS[0];
+  const original = target.protocol;
+  try {
+    target.protocol = "anycubic-lan";
+    const set = profiles.getSet(setId);
+    assert.equal(profiles.printerCoverage().find((p) => p.printerId === target.id)?.jobsSupported, false);
+    assert.throws(() => profiles.createSet({ ...set, name: "test" }), /только для наблюдения/);
+    await assert.rejects(slice.createSlice({ artifactId, profileSetId: setId }), /только для наблюдения/);
+    assert.equal(runner.sliceCount, 0);
+  } finally {
+    target.protocol = original;
+  }
+});
+
 test("printer coverage flags the Ender 3 V3 KE as having no machine profile", () => {
   seedActiveTrio(); // adds a Creality K2 machine profile only
   const coverage = profiles.printerCoverage();
   const ke = coverage.find((c) => c.printerId === "ender3-v3-ke");
   assert.ok(ke);
+  assert.equal(ke.jobsSupported, true, "manual transfer is still supported");
   assert.equal(ke.hasAnyProfile, false);
   assert.equal(ke.hasActiveProfile, false);
   const k2 = coverage.find((c) => c.printerId === "creality-k2");

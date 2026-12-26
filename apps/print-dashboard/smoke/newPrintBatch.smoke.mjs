@@ -62,7 +62,7 @@ test("«Новая печать» пакетом: две модели → оди
         runtime: { available: true },
         profileCounts: { active: 3, quarantined: 0, invalid: 0, total: 3 },
         missingParents: [],
-        coverage: [{ printerId: "creality-k2", printerName: "Creality K2", model: "Creality K2", printerClass: null, hasAnyProfile: true, hasActiveProfile: true, activeProfileName: "K2" }]
+        coverage: [{ printerId: "creality-k2", jobsSupported: true, printerName: "Creality K2", model: "Creality K2", printerClass: null, hasAnyProfile: true, hasActiveProfile: true, activeProfileName: "K2" }]
       },
       "/api/print/slicing/profile-sets": {
         sets: [{ id: "set_k2", name: "K2 · PETG", approved: true, validation: "valid", printerId: "creality-k2", printerClass: null, warnings: [], blockers: [] }]

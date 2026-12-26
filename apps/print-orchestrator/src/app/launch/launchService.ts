@@ -9,13 +9,14 @@ import {
 import { BED_CLEARING_TYPES } from "../../domain/operations/states";
 import { assignmentHolds } from "../../domain/print/assignmentAuthority";
 import { ID_PREFIX, newId } from "../../domain/print/ids";
-import type { Assignment, PrintTask } from "../../domain/print/types";
+import type { Artifact, Assignment, PrintTask } from "../../domain/print/types";
+import { NO_FILE_MESSAGE, resolveDispatchFile } from "../../domain/print/taskFile";
 import type { PrintQueueStore } from "../../domain/print/repositories";
 import { NON_OVERRIDABLE, type EligibilityReason } from "../../domain/dispatch/reasons";
 import type { DispatchEligibility } from "../../domain/dispatch/eligibility";
 import type { FeedPlan } from "../../domain/printers/feedPlan";
 import type { PrinterConfig } from "../../infra/printers/config";
-import { capabilitiesOf } from "../../infra/printers/capabilities";
+import { capabilitiesOf, requireCapability } from "../../infra/printers/capabilities";
 import type { DeviceArtifactService } from "../dispatch/deviceArtifactService";
 import type { DispatchResult, DispatchService } from "../dispatch/dispatchService";
 import type { RunLifecycleService } from "../dispatch/runLifecycle";
@@ -24,7 +25,7 @@ import type { PrintQueueService } from "../printQueue/printQueueService";
 import { formatEta } from "../printQueue/projection";
 import type { SchedulerService } from "../scheduling/schedulerService";
 import { remainingBlockers } from "../dispatch/dispatchGate";
-import { explainLaunchFailure, primaryProblem, type LaunchProblem } from "./problems";
+import { explainLaunchFailure, explainReason, primaryProblem, type LaunchProblem } from "./problems";
 
 /**
  * The **one** operation behind the "Запустить печать" button.
@@ -368,7 +369,7 @@ export class LaunchService {
       // nothing is recommended at all, the least-blocked candidate supplies it:
       // "нет подходящего принтера" with no reason is the least useful true
       // statement the screen could make.
-      primaryProblem: primaryProblem((focus ?? leastBlocked(views))?.problems ?? []),
+      primaryProblem: launchProblem(task, artifact, focus ?? leastBlocked(views)),
       // The exit from an unconfirmed attempt, offered where the operator hits
       // the wall rather than in a separate screen they have no reason to open.
       unresolvedRunId:
@@ -504,12 +505,12 @@ export class LaunchService {
     // that came closest — never the bare "нет готового принтера", which names no
     // machine, no reason and no action.
     const closest = leastBlocked(views);
-    const problem = primaryProblem(closest?.problems ?? []);
+    const problem = launchProblem(task, artifact, closest);
     return {
       taskId: task.id,
       state: "blocked",
       summary: problem
-        ? views.length === 1 || !closest
+        ? views.length === 1 || !closest || problem.code === "NO_FILE"
           ? problem.title
           : `${problem.title} (${closest.printerName})`
         : "Нет совместимого принтера",
@@ -597,7 +598,7 @@ export class LaunchService {
     const chosenId = request.printerId ?? preview.recommendedPrinterId;
     if (!chosenId) {
       throw new JobError(
-        "Нет принтера, готового принять это задание",
+        preview.primaryProblem?.code === "NO_FILE" ? NO_FILE_MESSAGE : "Нет принтера, готового принять это задание",
         { blockers: firstBlockers(preview.candidates) }
       );
     }
@@ -620,6 +621,7 @@ export class LaunchService {
     }
     const printer = this.deps.resolvePrinter(chosenId);
     if (!printer) throw new NotFoundError(`Принтер «${chosenId}»`);
+    requireCapability(printer, "supportsJobs");
 
     // 2 ── Physical confirmations, before anything is uploaded or reserved.
     const given = new Set(request.confirmations ?? []);
@@ -1207,6 +1209,14 @@ function isUnconfirmedRun(run: { state: string; startedAt: string | null }): boo
 /** The candidate closest to being startable — the most useful "why not". */
 function leastBlocked(candidates: LaunchCandidateView[]): LaunchCandidateView | null {
   return [...candidates].sort((a, b) => a.blockers.length - b.blockers.length)[0] ?? null;
+}
+
+function launchProblem(task: PrintTask, artifact: Artifact | null, candidate: LaunchCandidateView | null) {
+  // With an empty inventory there is no per-printer preflight to explain the missing input.
+  if (!candidate && !artifact && !resolveDispatchFile(task, artifact)) {
+    return explainReason({ code: "NO_FILE", message: NO_FILE_MESSAGE }, "blocker");
+  }
+  return primaryProblem(candidate?.problems ?? []);
 }
 
 /** The blockers of the least-blocked candidate — the most useful "why not". */

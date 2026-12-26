@@ -1,4 +1,4 @@
-import { JobError, NotFoundError, ValidationError } from "../../core/errors";
+import { JobError, NotFoundError, ValidationError, VersionConflictError } from "../../core/errors";
 import { newId, ID_PREFIX } from "../../domain/print/ids";
 import { assertTransition, PRINT_TASK_TRANSITIONS } from "../../domain/print/states";
 import type {
@@ -64,6 +64,8 @@ export interface ManualTaskInput {
 
 /** A partial update of a task's scheduling parameters (all fields optional). */
 export interface TaskSchedulingPatch {
+  /** Omitted keeps the pin. Null removes only the binding, not the printer hint. */
+  pinnedPrinterId?: string | null;
   priority?: number;
   notBefore?: string | null;
   deadline?: string | null;
@@ -102,6 +104,7 @@ export class TaskCommands {
     if (!title) throw new ValidationError("Поле «title» обязательно");
 
     const printer = input.printer?.trim() || null;
+    if (printer) this.ctx.assertJobTarget(printer, true);
     const file = input.file?.trim() || null;
     const runnable = printer !== null;
     const iso = this.ctx.nowIso();
@@ -393,7 +396,7 @@ export class TaskCommands {
     assertWindowOrder(notBefore, deadline);
     const priority = normalizePriority(input.priority, 0);
     const pinned = input.pinnedPrinterId?.trim() || null;
-    if (pinned) this.ctx.assertPrinterConfigured(pinned);
+    if (pinned) this.ctx.assertJobTarget(pinned);
 
     return this.store.transaction(() => {
       const repos = this.store.repositories;
@@ -573,7 +576,7 @@ export class TaskCommands {
       // A printer-scoped variant pins its printer so the start goes to the exact
       // device the file was sliced for; a class-scoped one leaves placement open.
       const pinnedPrinterId = variant.targetPrinterId ?? task.pinnedPrinterId;
-      if (pinnedPrinterId) this.ctx.assertPrinterConfigured(pinnedPrinterId);
+      if (pinnedPrinterId) this.ctx.assertJobTarget(pinnedPrinterId);
 
       // Idempotency: an identical repeat is a no-op. Everything below is a write,
       // so bail out *before* it rather than re-auditing and re-versioning the row.
@@ -665,11 +668,17 @@ export class TaskCommands {
   setTaskScheduling(id: string, patch: TaskSchedulingPatch, actor?: string): PrintTask {
     return this.store.transaction(() => {
       const task = this.queries.getTask(id);
+      if (patch.expectedVersion !== undefined && patch.expectedVersion !== task.version) {
+        throw new VersionConflictError("задания", id, patch.expectedVersion);
+      }
       if (isTaskTerminal(task.state) || task.state === "PRINTING" || task.state === "DISPATCHING") {
         throw new ValidationError(
           `Параметры планирования нельзя менять для задания в состоянии «${task.state}»`
         );
       }
+      const pinned = patch.pinnedPrinterId === undefined ? task.pinnedPrinterId : patch.pinnedPrinterId?.trim() || null;
+      if (patch.pinnedPrinterId !== undefined && pinned) this.ctx.assertJobTarget(pinned);
+      const pinChanged = pinned !== task.pinnedPrinterId;
       const notBefore =
         patch.notBefore === undefined ? task.notBefore : parseIsoOrNull(patch.notBefore, "notBefore");
       const deadline =
@@ -679,6 +688,8 @@ export class TaskCommands {
       assertWindowOrder(notBefore, deadline);
       const next: PrintTask = {
         ...task,
+        pinnedPrinterId: pinned,
+        targetPrinter: pinChanged && pinned ? pinned : task.targetPrinter,
         priority: patch.priority === undefined ? task.priority : normalizePriority(patch.priority, task.priority),
         notBefore,
         deadline,
@@ -697,13 +708,24 @@ export class TaskCommands {
         material: patch.material === undefined ? task.material : patch.material?.trim() || null,
         // An explicit operator choice must survive future analysis refreshes.
         metadata: patch.material === undefined ? task.metadata : { ...task.metadata, materialAnalysisId: null },
-        version: patch.expectedVersion ?? task.version,
         updatedAt: this.ctx.nowIso()
       };
+      const paramsChanged = next.priority !== task.priority || next.notBefore !== task.notBefore ||
+        next.deadline !== task.deadline || next.dayNightPreference !== task.dayNightPreference ||
+        next.unattendedAllowed !== task.unattendedAllowed || next.material !== task.material ||
+        next.metadata.materialAnalysisId !== task.metadata.materialAnalysisId;
+      if (!paramsChanged && !pinChanged) return task;
       const saved = this.store.repositories.tasks.update(next);
-      // Priority/deadline/window are exactly what the placement was computed from.
-      this.ctx.invalidatePlacementsFor(task.id, "изменены параметры планирования", actor);
-      this.ctx.recordAudit({
+      const reason = pinChanged ? "изменено закрепление принтера" : "изменены параметры планирования";
+      this.ctx.invalidatePlacementsFor(task.id, reason, actor);
+      if (pinChanged) this.ctx.recordAudit({
+        entityType: "print_task",
+        entityId: id,
+        action: pinned ? "pinned" : "unpinned",
+        actor,
+        detail: { printerId: pinned }
+      });
+      if (paramsChanged) this.ctx.recordAudit({
         entityType: "print_task",
         entityId: task.id,
         action: "scheduling_updated",
@@ -792,42 +814,12 @@ export class TaskCommands {
   pinPrinter(id: string, printerId: string, actor?: string): PrintTask {
     const pinned = printerId.trim();
     if (!pinned) throw new ValidationError("Не указан принтер для закрепления");
-    this.ctx.assertPrinterConfigured(pinned);
-    return this.store.transaction(() => {
-      const task = this.queries.getTask(id);
-      if (isTaskTerminal(task.state)) {
-        throw new ValidationError(`Нельзя закрепить принтер для завершённого задания «${task.state}»`);
-      }
-      const saved = this.store.repositories.tasks.update({
-        ...task,
-        pinnedPrinterId: pinned,
-        targetPrinter: pinned,
-        updatedAt: this.ctx.nowIso()
-      });
-      this.ctx.recordAudit({
-        entityType: "print_task",
-        entityId: task.id,
-        action: "pinned",
-        actor,
-        detail: { printerId: pinned }
-      });
-      return saved;
-    });
+    return this.setTaskScheduling(id, { pinnedPrinterId: pinned }, actor);
   }
 
   /** Removes a task's printer pin (leaves the soft `targetPrinter` hint intact). */
   unpinPrinter(id: string, actor?: string): PrintTask {
-    return this.store.transaction(() => {
-      const task = this.queries.getTask(id);
-      if (task.pinnedPrinterId === null) return task;
-      const saved = this.store.repositories.tasks.update({
-        ...task,
-        pinnedPrinterId: null,
-        updatedAt: this.ctx.nowIso()
-      });
-      this.ctx.recordAudit({ entityType: "print_task", entityId: task.id, action: "unpinned", actor });
-      return saved;
-    });
+    return this.setTaskScheduling(id, { pinnedPrinterId: null }, actor);
   }
 }
 

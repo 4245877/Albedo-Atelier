@@ -1,4 +1,5 @@
 import type { LaunchCandidate } from "../../domain/launch/selection";
+import { NO_FILE_MESSAGE } from "../../domain/print/taskFile";
 
 /**
  * Turning internal refusal codes into something an operator can act on.
@@ -61,7 +62,13 @@ interface Translation {
  * domain already emits, so adding a rule there surfaces here by its code rather
  * than by string matching on a message.
  */
+const missingFile = {
+  title: NO_FILE_MESSAGE,
+  action: "Загрузите файл через «Новую печать». Появится отдельное задание, эта запись останется в очереди."
+};
+
 const TRANSLATIONS: Record<string, Translation> = {
+  no_file: missingFile,
   printer_offline: {
     title: "Принтер недоступен",
     action: "Принтер не отвечает по сети. Проверьте питание и подключение."
@@ -302,10 +309,7 @@ const TRANSLATIONS: Record<string, Translation> = {
     title: "Формат файла не распознан",
     action: "Содержимое не похоже ни на один поддерживаемый формат. Проверьте, что файл не повреждён."
   },
-  NO_FILE: {
-    title: "У задания нет файла",
-    action: "Задание ни на что не ссылается. Загрузите файл и поставьте его в очередь."
-  },
+  NO_FILE: missingFile,
   BAD_FILE_PATH: {
     title: "Недопустимый путь файла",
     action: "Имя файла на устройстве не проходит проверку. Подготовьте файл заново."
@@ -707,7 +711,7 @@ const CAUSE_RANK: Record<string, number> = {
   ANALYSIS_IN_PROGRESS: 2,
   FORMAT_MISMATCH: 2,
   FORMAT_UNKNOWN: 2,
-  NO_FILE: 2,
+  NO_FILE: -1,
   NO_QUEUE_ENTRY: 2,
   TASK_STATE: 2,
   ENTRY_STATE: 2,

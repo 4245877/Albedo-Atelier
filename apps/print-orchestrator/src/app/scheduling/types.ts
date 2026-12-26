@@ -252,6 +252,8 @@ export interface PlanDetail {
   frozen: PlanAssignmentView[];
   timeline: PrinterTimeline[];
   staleness: PlanStaleness;
+  /** Only a current draft with proposals or live positions to carry. */
+  canConfirm: boolean;
   /** The instant this recommendation was computed against (plan build time). */
   generatedAt: string;
   /** End of the frozen horizon at build time; null when nothing is frozen. */
@@ -266,7 +268,7 @@ export interface CompatibilityRow {
 }
 
 export interface CompatibilityMatrix {
-  printers: { id: string; name: string }[];
+  printers: { id: string; name: string; jobsSupported: boolean }[];
   rows: CompatibilityRow[];
 }
 

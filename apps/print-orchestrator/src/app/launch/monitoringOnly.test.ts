@@ -346,11 +346,76 @@ test("the planner never places a job on it", () => {
   );
 });
 
-test("no file is prepared or confirmed for it, even after a placement by hand", async () => {
+test("manual placement is refused, including delivery against a pre-existing invalid placement", async () => {
   const task = queuedGcode();
-  // A placement is only an intention; the queue keeps accepting it as before.
-  const assignment = h.queue.assignTask(task.id, "kobra-x", { reason: "проверка" });
+  assert.throws(() => h.queue.assignTask(task.id, "kobra-x"), PrinterCapabilityError);
+  assert.throws(() => h.queue.pinPrinter(task.id, "kobra-x"), PrinterCapabilityError);
+  assert.throws(() => h.queue.addTask({ title: "test", pinnedPrinterId: "kobra-x" }), PrinterCapabilityError);
+  assert.equal(h.store.repositories.assignments.listByTask(task.id).length, 0);
+  // Simulate a placement predating the queue-side check.
+  const prior = h.queue.assignTask(task.id, "k2");
+  const assignment = h.store.repositories.assignments.update({ ...prior, printerId: "kobra-x" });
   await assert.rejects(() => h.devices.prepare(assignment.id), PrinterCapabilityError);
   await assert.rejects(() => h.devices.confirmManualTransfer(assignment.id, "operator"), PrinterCapabilityError);
   nothingHappenedOnKobra();
+});
+
+test("a name shared with ready G-code supplies no file, slice or permission to launch", () => {
+  const ready = queuedGcode();
+  const { task } = h.queue.addTask({ title: ready.title, pinnedPrinterId: "k2" });
+  const detail = h.queue.getTaskDetail(task.id);
+  assert.deepEqual(detail.fileInfo, { kind: "missing", path: null });
+  assert.equal(h.queue.listOpenQueue().find((r) => r.task.id === task.id)?.fileInfo?.kind, "missing");
+  assert.equal(h.queue.getTaskDetail(ready.id).fileInfo.kind, "executable");
+  const matrix = h.scheduler.compatibilityMatrix();
+  assert.equal(matrix.printers.find((p) => p.id === "kobra-x")?.jobsSupported, false);
+  for (const result of matrix.rows.find((r) => r.taskId === task.id)!.results) {
+    assert.equal(result.blockers[0].code, "no_file");
+    assert.ok(!result.blockers.some((b) => b.code === "slice_missing"));
+  }
+  const preview = h.launch.preview(task.id);
+  assert.equal(preview.primaryProblem?.code, "NO_FILE");
+  assert.equal(preview.recommendedPrinterId, null);
+  const readiness = h.launch.readinessForTaskId(task.id);
+  assert.equal(readiness.summary, "К заданию не прикреплён файл");
+  assert.equal(readiness.canLaunch, false);
+  const gate = h.scheduler.dispatchEligibility({ taskId: task.id, printerId: "kobra-x", mode: "manual" });
+  assert.equal(gate.reasons.filter((r) => r.code === "NO_FILE").length, 1);
+  for (const code of ["PRINTER_MONITORING_ONLY", "PINNED_ELSEWHERE"]) {
+    assert.ok(gate.reasons.some((r) => r.code === code && r.severity === "blocker"));
+  }
+  assert.ok(!gate.reasons.some((r) => r.code === "SLICE_VARIANT_MISSING"));
+  assert.deepEqual(h.startCalls, []);
+});
+
+test("task edits and pins share one optimistic write and one placement withdrawal", (t) => {
+  const task = queuedGcode();
+  const draft = h.scheduler.buildDraftPlan();
+  const proposal = draft.assignments[0].assignment;
+  const patch = { priority: 7, expectedVersion: task.version, pinnedPrinterId: "k2" };
+  const save = (changes: Partial<typeof patch>) => h.queue.setTaskScheduling(task.id, { ...patch, ...changes });
+  assert.throws(() => save({ pinnedPrinterId: "kobra-x" }), PrinterCapabilityError);
+  assert.throws(() => save({ expectedVersion: task.version - 1 }), /Конфликт версий/);
+  // The audit follows the task write and the actual withdrawal. Fail there to
+  // exercise rollback, in addition to validation before either write.
+  const failure = t.mock.method(h.store.repositories.audit, "insert", () => { throw new Error("audit failed"); });
+  assert.throws(() => save({}), /audit failed/);
+  failure.mock.restore();
+  assert.deepEqual(h.queue.getTask(task.id), task);
+  assert.deepEqual(h.store.repositories.assignments.getById(proposal.id), proposal);
+  assert.equal(h.scheduler.getPlan(draft.plan.id).canConfirm, true);
+  const saved = save({});
+  assert.equal(saved.version, task.version + 1);
+  assert.equal(saved.priority, 7);
+  assert.equal(saved.pinnedPrinterId, "k2");
+  assert.ok(h.store.repositories.assignments.getById(proposal.id)?.invalidatedAt);
+  assert.equal(h.scheduler.getPlan(draft.plan.id).staleness.stale, true);
+  const fresh = h.scheduler.recomputeRecommendations("manual");
+  assert.equal(h.queue.pinPrinter(task.id, "k2").version, saved.version);
+  assert.equal(h.scheduler.getPlan(fresh.plan.id).canConfirm, true);
+  const loose = h.queue.unpinPrinter(task.id);
+  assert.equal(loose.pinnedPrinterId, null);
+  assert.equal(loose.targetPrinter, "k2");
+  assert.equal(h.scheduler.getPlan(fresh.plan.id).canConfirm, false);
+  assert.ok(h.store.repositories.assignments.getById(fresh.assignments[0].assignment.id)?.invalidatedAt);
 });

@@ -94,7 +94,7 @@ test("params, pin/unpin and reorder round-trip over HTTP", async () => {
     method: "POST",
     url: `/api/print/scheduler/tasks/${taskId}/params`,
     headers: auth,
-    payload: { priority: 7, deadline: "2026-07-18T09:00:00.000Z", dayNightPreference: "night" }
+    payload: { expectedVersion: detail.task.version, priority: 7, deadline: "2026-07-18T09:00:00.000Z", dayNightPreference: "night" }
   });
   assert.equal(params.statusCode, 200);
   assert.equal(params.json().task.priority, 7);
@@ -150,13 +150,64 @@ test("GET /scheduler/compatibility and the plan lifecycle respond over HTTP", as
   assert.equal(draft.json().plan.plan.state, "DRAFT");
   assert.equal(draft.json().plan.plan.revision, 1);
 
-  const confirm = await app.inject({
-    method: "POST",
-    url: `/api/print/scheduler/plans/${planId}/confirm`,
-    headers: auth
+  const url = `/api/print/scheduler/plans/${planId}/confirm`;
+  assert.equal(draft.json().plan.canConfirm, false);
+  for (const expectedVersion of [undefined, null, "1", 1.5, 0]) {
+    const bad = await app.inject({ method: "POST", url, headers: auth, payload: { expectedVersion } });
+    assert.equal(bad.statusCode, 400);
+  }
+  const confirm = await app.inject({ method: "POST", url, headers: auth, payload: { expectedVersion: 1 } });
+  assert.equal(confirm.statusCode, 409);
+  assert.match(confirm.json().error.message, /нет назначений.*Пересчитайте/);
+  const wrongVersion = await app.inject({ method: "POST", url, headers: auth, payload: { expectedVersion: 2 } });
+  assert.equal(wrongVersion.statusCode, 409);
+  assert.match(wrongVersion.json().error.message, /Версия черновика/);
+  const added = await app.inject({
+    method: "POST", url: "/api/print/scheduler/queue", headers: auth, payload: { title: "Later" }
   });
-  assert.equal(confirm.statusCode, 200);
-  assert.equal(confirm.json().plan.plan.state, "ACTIVE");
+  assert.equal(added.statusCode, 200);
+  const stale = await app.inject({ method: "POST", url, headers: auth, payload: { expectedVersion: 1 } });
+  assert.equal(stale.statusCode, 409);
+  assert.match(stale.json().error.message, /очередь.*Пересчитайте/);
+  const reread = await app.inject({ method: "GET", url: `/api/print/scheduler/plans/${planId}` });
+  assert.equal(reread.json().plan.state, "DRAFT");
+  assert.equal(reread.json().staleness.stale, true);
+});
+
+test("HTTP pin, assignment and atomic params check adapter support with no live devices", async (t) => {
+  const { farmStore } = await import("../../app/farmStore");
+  const { openPrintQueueStore } = await import("../../infra/db/store");
+  const { PrintQueueService } = await import("../../app/printQueue/printQueueService");
+  const db = openPrintQueueStore(":memory:");
+  t.after(() => db.close());
+  const configs = ["moonraker", "bambu", "anycubic-lan"].map((protocol, i) => ({
+    id: ["k2", "a1", "observer"][i], protocol, name: "Test", enabled: true
+  } as import("../../infra/printers/config").PrinterConfig));
+  const queue = new PrintQueueService(db, { resolvePrinter: (id) => configs.find((p) => p.id === id) });
+  t.mock.getter(farmStore, "printQueue", () => queue);
+  const post = (url: string, payload: object) =>
+    app.inject({ method: "POST", url: "/api/print" + url, headers: auth, payload });
+  const observer = { title: "Cable.gcode", pinnedPrinterId: "observer" };
+  assert.equal((await post("/scheduler/queue", observer)).statusCode, 409);
+  const { task } = queue.addTask({ ...observer, pinnedPrinterId: "k2" });
+  const path = `/scheduler/tasks/${task.id}`;
+  assert.equal((await post(path + "/pin", { printer: "observer" })).statusCode, 409);
+  assert.equal((await post(`/tasks/${task.id}/assign`, { printer: "observer" })).statusCode, 409);
+  const edit = (patch: object) => post(path + "/params", patch);
+  assert.equal((await edit({ priority: 3, pinnedPrinterId: "a1" })).statusCode, 400);
+  assert.equal((await edit({ expectedVersion: 1, priority: 3, pinnedPrinterId: false })).statusCode, 400);
+  assert.equal((await edit({ expectedVersion: 1, priority: 3, pinnedPrinterId: "observer" })).statusCode, 409);
+  assert.deepEqual(queue.getTask(task.id), task);
+  const saved = await edit({ expectedVersion: 1, priority: 3, pinnedPrinterId: "a1" });
+  assert.equal(saved.json().task.version, 2);
+  assert.equal(saved.json().task.pinnedPrinterId, "a1");
+  assert.equal((await edit({ expectedVersion: 1, priority: 5, pinnedPrinterId: null })).statusCode, 409);
+  assert.equal(queue.getTask(task.id).priority, 3);
+  assert.equal((await edit({ expectedVersion: 2, priority: 4 })).json().task.pinnedPrinterId, "a1");
+  assert.equal((await edit({ expectedVersion: 3, pinnedPrinterId: null })).statusCode, 200);
+  const reread = await app.inject({ method: "GET", url: "/api/print/scheduler/queue" });
+  assert.equal(reread.json().queue[0].task.pinnedPrinterId, null);
+  assert.equal(reread.json().queue[0].task.targetPrinter, "a1");
 });
 
 test("POST /scheduler/recompute recalculates the recommendations and only that", async () => {

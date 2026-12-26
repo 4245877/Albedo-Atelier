@@ -11,6 +11,7 @@ import {
 import type { Assignment, BedCycle, PrintTask, QueueEntry } from "../../domain/print/types";
 import { recordAuditEvent, type AuditInput } from "../audit";
 import type { PrinterConfig } from "../../infra/printers/config";
+import { requireCapability } from "../../infra/printers/capabilities";
 
 /** How a queue reservation is positioned relative to the current tail. */
 export const POSITION_STEP = 10;
@@ -77,11 +78,14 @@ export class PrintQueueContext {
     return this.resolvePrinterFn?.(printerId);
   }
 
-  /** Refuses a pin to a printer the farm does not know (when a config check is wired). */
-  assertPrinterConfigured(printerId: string): void {
-    if (this.isPrinterConfiguredFn && !this.isPrinterConfiguredFn(printerId)) {
+  /** Job support belongs to the adapter, independent of current reachability.
+   * Legacy free-text hints may also refer to a printer not yet configured. */
+  assertJobTarget(printerId: string, hintOnly = false): void {
+    const printer = this.resolvePrinter(printerId);
+    if (!hintOnly && ((this.resolvePrinterFn && !printer) || this.isPrinterConfiguredFn?.(printerId) === false)) {
       throw new ValidationError(`Принтер «${printerId}» отсутствует в конфигурации фермы`);
     }
+    if (printer) requireCapability(printer, "supportsJobs", "принтер подключён только для наблюдения");
   }
 
   nextPosition(): number {

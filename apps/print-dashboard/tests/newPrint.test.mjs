@@ -32,8 +32,8 @@ const GCODE = {
 };
 const ANALYSING = { artifact: { id: "art_w", name: "wip.3mf" }, analysis: { state: "running" }, status: { next: { kind: "wait", explanation: "анализ" } } };
 
-const K2 = { printerId: "creality-k2", printerName: "Creality K2", model: "Creality K2", printerClass: "K2-Farm" };
-const A1 = { printerId: "bambu-a1", printerName: "Bambu Lab A1", model: "Bambu Lab A1", printerClass: null };
+const K2 = { printerId: "creality-k2", jobsSupported: true, printerName: "Creality K2", model: "Creality K2", printerClass: "K2-Farm" };
+const A1 = { printerId: "bambu-a1", jobsSupported: true, printerName: "Bambu Lab A1", model: "Bambu Lab A1", printerClass: null };
 
 const SETS = [
   { id: "set_k2", name: "K2 · PETG", approved: true, validation: "valid", printerId: "creality-k2", printerClass: null, warnings: [] },
@@ -57,8 +57,20 @@ test("recipes for a printer: approved and not blocked, bound to it or to its cla
   assert.deepEqual(recipesFor(SETS, A1), []);
   const choices = printerChoices([K2, A1], SETS, "model");
   assert.deepEqual(choices.map((c) => [c.printerId, c.recipes, c.usable]), [["creality-k2", 2, true], ["bambu-a1", 0, false]]);
-  // A G-code needs no recipe: every printer is a candidate (the launch window judges it).
+  // G-code needs no recipe on a job-capable printer.
   assert.ok(printerChoices([K2, A1], SETS, "print").every((c) => c.usable));
+});
+
+test("monitoring-only targets are excluded for both models and G-code, even with an old selection", () => {
+  const observer = { ...K2, jobsSupported: false };
+  const coverage = [observer, { ...A1, online: false }];
+  for (const kind of ["model", "print"]) {
+    assert.deepEqual(printerChoices(coverage, SETS, kind).map((p) => p.printerId), [A1.printerId]);
+  }
+  for (const file of [STL, GCODE]) {
+    const selection = { artifactId: file.artifact.id, printerId: observer.printerId, setId: "set_k2" };
+    assert.equal(resolveFlow(selection, data({ coverage })).current, "printer");
+  }
 });
 
 test("the flow walks the six steps in order for a model", () => {

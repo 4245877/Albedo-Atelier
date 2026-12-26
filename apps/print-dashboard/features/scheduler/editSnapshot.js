@@ -21,6 +21,7 @@ export function createSnapshot(task) {
   return Object.freeze({
     taskId: task.id,
     version: task.version,
+    pinnedPrinterId: task.pinnedPrinterId ?? null,
     openedAt: Date.now()
   });
 }
@@ -50,6 +51,9 @@ export function paramsPayload(snapshot, fields) {
   };
   if (snapshot && typeof snapshot.version === "number") {
     payload.expectedVersion = snapshot.version;
+    if (fields.pin !== undefined && (fields.pin || null) !== snapshot.pinnedPrinterId) {
+      payload.pinnedPrinterId = fields.pin || null;
+    }
   }
   return payload;
 }

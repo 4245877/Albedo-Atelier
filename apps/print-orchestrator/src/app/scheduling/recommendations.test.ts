@@ -680,6 +680,31 @@ test("12. план не вызывает upload, dispatch или команды 
   }
 });
 
+test("schedule and open operations matter, elapsed time and telemetry age alone do not", () => {
+  const h = makeHarness({ printers: [printer("p1")] });
+  const operator = withSchedule(h);
+  h.clock.now = MORNING;
+  addTask(h.store, "part");
+  const svc = h.scheduler();
+  const first = svc.buildDraftPlan().plan;
+  h.operations.open({ type: "MATERIAL_CHANGE", printerId: "p1" });
+  assert.match(svc.getPlan(first.id).staleness.reason!, /операции/);
+  assert.throws(() => svc.confirmPlan(first.id, undefined, first.version), /операции/);
+  const next = svc.recomputeRecommendations("manual").plan;
+  h.schedule.setWeeklySchedule(operator, { timeZone: "UTC", available: [
+    { weekday: 1, start: "09:00", end: "17:00" }
+  ], sleep: [] });
+  assert.match(svc.getPlan(next.id).staleness.reason!, /расписание/);
+  assert.throws(() => svc.confirmPlan(next.id, undefined, next.version), /расписание/);
+  withSchedule(h);
+  const fresh = svc.recomputeRecommendations("manual").plan;
+  h.clock.now = new Date(MORNING.getTime() + 3 * H);
+  h.printers[0].telemetryAgeMs = 1_500;
+  assert.equal(h.scheduler().getPlan(fresh.id).canConfirm, true);
+  assert.equal(h.scheduler().confirmPlan(fresh.id, undefined, fresh.version).plan.state, "ACTIVE");
+  assert.deepEqual(h.store.repositories.printRuns.listActive(), []);
+});
+
 // ── 13. The superseded plan is marked stale ────────────────────────────────
 
 test("13. старый план помечается устаревшим", () => {

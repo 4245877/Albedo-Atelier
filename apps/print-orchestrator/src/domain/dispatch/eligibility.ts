@@ -26,6 +26,7 @@
  */
 
 import { gcodeFlavorFitsProtocol } from "../shared/gcodeFlavor";
+import { NO_FILE_MESSAGE } from "../print/taskFile";
 import type { FeedPlan, FeedProblemCode } from "../printers/feedPlan";
 import { normalizePrinterModel, printerModelsMatchStrict } from "../slicing/printerModel";
 import {
@@ -389,6 +390,7 @@ export interface DispatchEligibility extends EligibilityResult {
  * means here is a compile error rather than a silent downgrade.
  */
 const PREFLIGHT_CODE_MAP: Record<PreflightReasonCode, ReasonCode> = {
+  no_file: REASON.NO_FILE,
   pinned_elsewhere: REASON.PINNED_ELSEWHERE,
   maintenance: REASON.MAINTENANCE_BLOCKED,
   printer_error: REASON.PRINTER_ERROR,
@@ -628,7 +630,9 @@ function pushQueueShape(f: DispatchFacts, push: (r: EligibilityReason) => void):
 
 function pushFileIdentity(f: DispatchFacts, push: (r: EligibilityReason) => void): void {
   if (!f.file) {
-    push(reason(REASON.NO_FILE, "blocker", "у задания не задан файл для запуска на принтере"));
+    push(f.artifact
+      ? reason(REASON.BAD_FILE_PATH, "blocker", "не задан путь файла на принтере")
+      : reason(REASON.NO_FILE, "blocker", NO_FILE_MESSAGE));
   } else if (!f.filePathValid) {
     push(reason(REASON.BAD_FILE_PATH, "blocker", `файл «${f.file}» не проходит проверку пути`, { file: f.file }));
   }

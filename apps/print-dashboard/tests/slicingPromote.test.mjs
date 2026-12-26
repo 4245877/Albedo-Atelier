@@ -46,7 +46,7 @@ const OUTPUT_OK = {
 
 function baseState(over = {}) {
   return {
-    runtime: { coverage: [{ printerId: "k2", printerName: "Creality K2" }] },
+    runtime: { coverage: [{ printerId: "k2", jobsSupported: true, printerName: "Creality K2" }] },
     profiles: [],
     sets: [{ id: "pset_1", name: "K2 · PLA", approved: true }],
     variants: [READY_VARIANT],
@@ -298,7 +298,7 @@ test("итоговое действие формы «Новый набор» о�
       { id: "p1", type: "process", name: "0.2 Balance", status: "active" },
       { id: "f1", type: "filament", name: "PETG", status: "active" }
     ],
-    runtime: { coverage: [{ printerId: "k2", printerName: "K2", printerClass: "k2", hasActiveProfile: true }] }
+    runtime: { coverage: [{ printerId: "k2", jobsSupported: true, printerName: "K2", printerClass: "k2", hasActiveProfile: true }] }
   });
   const note = html.indexOf("В набор попадают только active-профили");
   const actions = html.indexOf('class="sch-edit-actions"');

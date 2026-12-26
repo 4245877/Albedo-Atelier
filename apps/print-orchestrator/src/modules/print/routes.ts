@@ -479,7 +479,7 @@ function registerArtifactRoutes(
  * Queue:
  *   GET  /scheduler/queue                the open scheduler queue (task + entry + artifact)
  *   POST /scheduler/queue                add a task           body: { title, artifactId?, material?, priority?, notBefore?, deadline?, dayNightPreference?, pinnedPrinterId?, unattendedAllowed?, night? }
- *   POST /scheduler/tasks/:id/params     update scheduling    body: { priority?, notBefore?, deadline?, dayNightPreference?, unattendedAllowed?, night?, material?, expectedVersion? }
+ *   POST /scheduler/tasks/:id/params     update scheduling    body: { expectedVersion, pinnedPrinterId?, priority?, notBefore?, deadline?, dayNightPreference?, unattendedAllowed?, night?, material? }
  *   POST /scheduler/tasks/:id/reorder    move in queue        body: { position, expectedVersion }
  *   POST /scheduler/tasks/:id/pin        pin a printer        body: { printer }
  *   POST /scheduler/tasks/:id/unpin      remove the pin
@@ -491,7 +491,7 @@ function registerArtifactRoutes(
  *   POST /scheduler/plans                build a fresh DRAFT plan   body: { name?, window? }
  *   POST /scheduler/plans/:id/recompute  recompute into a new DRAFT revision   body: { trigger? }
  *   POST /scheduler/recompute            recompute the live plan (or build the first) body: { trigger? }
- *   POST /scheduler/plans/:id/confirm    confirm a DRAFT (→ ACTIVE)
+ *   POST /scheduler/plans/:id/confirm    confirm a DRAFT (→ ACTIVE) body: { expectedVersion }
  *   GET  /scheduler/night                night (unattended) candidates + rejections
  *
  * Everything here is a **recommendation**: a plan names a printer, a slice and a
@@ -583,9 +583,7 @@ function registerSchedulerRoutes(
   app.post<{ Params: { id: string }; Body: { expectedVersion?: unknown } }>(
     "/scheduler/plans/:id/confirm",
     async (request) => {
-      const raw = request.body?.expectedVersion;
-      const expectedVersion =
-        typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+      const expectedVersion = requireVersion(request.body?.expectedVersion);
       // Actor is intentionally omitted → the service stamps confirmedBy = "operator".
       // The whole API is guarded by one shared token (single-operator model), so
       // there is no distinct principal to attribute yet; when per-user auth lands,
@@ -706,10 +704,24 @@ function shapeManualTask(body: unknown): ManualTaskInput {
   return input;
 }
 
+function requireVersion(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new ValidationError("Укажите версию показанной записи (expectedVersion). Обновите данные.");
+  }
+  return value;
+}
+
 /** Narrows an untrusted body into {@link TaskSchedulingPatch}; only present fields are set. */
 function shapeSchedulingPatch(body: unknown): TaskSchedulingPatch {
   const src = (body ?? {}) as Record<string, unknown>;
-  const patch: TaskSchedulingPatch = {};
+  const patch: TaskSchedulingPatch = { expectedVersion: requireVersion(src.expectedVersion) };
+  if ("pinnedPrinterId" in src) {
+    const id = src.pinnedPrinterId;
+    if (id !== null && (typeof id !== "string" || !id.trim())) {
+      throw new ValidationError("Для закрепления укажите ID принтера, для снятия — null");
+    }
+    patch.pinnedPrinterId = id;
+  }
   if (typeof src.priority === "number" && Number.isFinite(src.priority)) patch.priority = src.priority;
   if ("notBefore" in src) patch.notBefore = optionalString(src.notBefore) ?? null;
   if ("deadline" in src) patch.deadline = optionalString(src.deadline) ?? null;
@@ -718,9 +730,6 @@ function shapeSchedulingPatch(body: unknown): TaskSchedulingPatch {
   if (typeof src.unattendedAllowed === "boolean") patch.unattendedAllowed = src.unattendedAllowed;
   if (typeof src.night === "boolean") patch.night = src.night;
   if ("material" in src) patch.material = optionalString(src.material) ?? null;
-  if (typeof src.expectedVersion === "number" && Number.isFinite(src.expectedVersion)) {
-    patch.expectedVersion = src.expectedVersion;
-  }
   return patch;
 }
 

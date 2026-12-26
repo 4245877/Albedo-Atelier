@@ -23,7 +23,7 @@ import type { ArtifactStorage } from "../../infra/storage/artifactStorage";
 import { SliceRuntimeUnavailableError, type SliceRunner } from "../../infra/slicing/sliceRunner";
 import type { StoreLogger } from "../../shared/logger";
 import type { ArtifactService } from "../artifacts/artifactService";
-import { normalizeClass, setMembersOf, targetOf, type SlicerPrinterRef } from "./profileService";
+import { assertPrintTarget, normalizeClass, setMembersOf, targetOf, type SlicerPrinterRef } from "./profileService";
 import { plateSizeRaw, resolvePlateForSlice, selectedPlateFor } from "./slicePlate";
 import { dimensionsOf, readSourceGeometry } from "./sourceGeometry";
 import { SLICE_SCALE_KEY, readPinnedSliceScale } from "../../domain/slicing/sliceScaleProvenance";
@@ -199,6 +199,11 @@ export class SliceService {
         );
       }
       targetPrinterId = set.printerId;
+      if (this.options.listPrinters) {
+        const target = this.options.listPrinters().find((p) => p.id === targetPrinterId);
+        if (!target) throw new ValidationError(`Принтер «${targetPrinterId}» не найден в конфигурации фермы`);
+        assertPrintTarget(target);
+      }
     } else {
       targetPrinterId = input.targetPrinterId ?? null;
       if (targetPrinterId) {
@@ -822,6 +827,7 @@ export class SliceService {
     if (!printer) {
       throw new ValidationError(`Принтер «${printerId}» не найден в конфигурации фермы`);
     }
+    assertPrintTarget(printer);
     if (setClass) {
       const printerClass = printer.printerClass ? normalizeClass(printer.printerClass) : null;
       if (printerClass !== normalizeClass(setClass)) {

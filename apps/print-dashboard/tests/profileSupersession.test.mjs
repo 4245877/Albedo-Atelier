@@ -12,7 +12,7 @@ import { createSetHtml, setsHtml } from "../features/slicing/view.js";
  * unapproved set on the current revisions.
  */
 
-const COVERAGE = [{ printerId: "creality-k2", printerName: "K2", printerClass: null, hasActiveProfile: true }];
+const COVERAGE = [{ printerId: "creality-k2", jobsSupported: true, printerName: "K2", printerClass: null, hasActiveProfile: true }];
 
 function profile(id, type, name, extra = {}) {
   return { id, type, name, status: "active", logicalId: `${type}:${name}`, warnings: [], blockers: [], metadata: {}, ...extra };

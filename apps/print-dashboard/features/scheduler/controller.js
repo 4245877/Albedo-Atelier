@@ -189,13 +189,10 @@ function onLoadError(err) {
   render();
 }
 
-/** The freshest plan worth showing: newest non-terminal (drafts/active), not a cancelled/superseded one. */
+/** Prefer a proposal. The confirmed plan is shown separately even if its date is later. */
 function pickLatestPlan(plans) {
-  const live = plans.filter((p) => p.state !== "CANCELLED" && p.state !== "COMPLETED");
-  if (!live.length) return null;
-  return [...live].sort(
-    (a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0) || b.revision - a.revision
-  )[0];
+  return plans.filter((p) => p.state === "DRAFT").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+    ?? plans.find((p) => p.state === "ACTIVE");
 }
 
 /** True while the operator is mid-edit — an open params editor or focus in a section input. */
@@ -256,8 +253,10 @@ function wireDelegates() {
         form.hidden = !form.hidden;
         if (!form.hidden && taskId) {
           // Opening the editor freezes the edit snapshot for this task.
-          const row = state.queue.find((r) => r.task.id === taskId);
-          if (row) editSnapshots.set(taskId, createSnapshot(row.task));
+          // Polling may have advanced state while another form kept this DOM open.
+          editSnapshots.set(taskId, createSnapshot({
+            id: taskId, version: Number(form.dataset.taskVersion), pinnedPrinterId: form.dataset.pin || null
+          }));
         } else if (form.hidden && taskId) {
           editSnapshots.delete(taskId);
         }
@@ -268,8 +267,6 @@ function wireDelegates() {
       render();
     } else if (action === "up" || action === "down") {
       void moveTask(taskId, action, btn);
-    } else if (action === "unpin") {
-      void run(`unpin:${taskId}`, () => apiPost(`/api/print/scheduler/tasks/${taskId}/unpin`), "Закрепление снято, Владыка", btn);
     } else if (action === "build-plan") {
       void run("build-plan", () => apiPost("/api/print/scheduler/plans", {}), "Черновик плана выстроен и ожидает вашего суда", btn);
     } else if (action === "recompute-all") {
@@ -286,7 +283,9 @@ function wireDelegates() {
     } else if (action === "confirm") {
       // Ручное подтверждение рекомендации. Оно НЕ загружает файлы, не резервирует
       // стол и не запускает принтер — только переводит черновик в план записи.
-      void run(`confirm:${id}`, () => apiPost(`/api/print/scheduler/plans/${id}/confirm`), "План подтверждён — да исполнится ваша воля (запуск по-прежнему только вручную)", btn);
+      const expectedVersion = Number(btn.dataset.version);
+      void run(`confirm:${id}`, () => apiPost(`/api/print/scheduler/plans/${id}/confirm`, { expectedVersion }),
+        "План подтверждён, Владыка. Печать не запущена.", btn);
     }
   });
 
@@ -323,6 +322,7 @@ async function saveParams(taskId, form, d, submitBtn) {
     // gets an honest 409 instead of silently clobbering a newer edit.
     const snapshot = editSnapshots.get(taskId) ?? null;
     const payload = paramsPayload(snapshot, {
+      pin: d.pin,
       priority: d.priority,
       dayNightPreference: d.dayNightPreference,
       notBefore: d.notBefore ? inputToIso(d.notBefore) : null,
@@ -331,12 +331,10 @@ async function saveParams(taskId, form, d, submitBtn) {
     });
     try {
       await apiPost(`/api/print/scheduler/tasks/${taskId}/params`, payload);
-      const pin = d.pin;
-      if (pin) await apiPost(`/api/print/scheduler/tasks/${taskId}/pin`, { printer: pin });
       editSnapshots.delete(taskId);
       toast("Параметры сохранены в точности, как вы повелели", "toast-ok");
     } catch (err) {
-      const conflict = /409|конфликт|version/i.test(String(err.message || ""));
+      const conflict = err.code === "VERSION_CONFLICT";
       toast(
         esc(conflict
           ? "Владыка, задание изменили в другом окне — я перечитала форму; соблаговолите проверить и сохранить заново"

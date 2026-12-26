@@ -22,6 +22,7 @@
 
 import type { PrinterFault } from "../printers/types";
 import type { BedCycleState } from "../print/types";
+import { NO_FILE_MESSAGE } from "../print/taskFile";
 import { gcodeFlavorFitsProtocol } from "../shared/gcodeFlavor";
 import { resolveEta, type EtaEstimate } from "./eta";
 
@@ -46,6 +47,7 @@ export type CompatibilityVerdict = "compatible" | "review" | "blocked";
  * so adding a reason without deciding what it means downstream does not compile.
  */
 export const PREFLIGHT_REASON = {
+  NO_FILE: "no_file",
   PINNED_ELSEWHERE: "pinned_elsewhere",
   MAINTENANCE: "maintenance",
   PRINTER_FAULT: "printer_fault",
@@ -154,6 +156,7 @@ export interface CompatibilityTaskInput {
    * printer-specific slice before it can print; false for a ready G-code task.
    */
   needsSlicing: boolean;
+  missingFile?: boolean;
 }
 
 export interface CompatibilityPrinterInput {
@@ -374,10 +377,8 @@ export function evaluateCompatibility(
   const review = (code: PreflightReasonCode, message: string): void => void reviews.push({ code, message });
   const warn = (code: PreflightReasonCode, message: string): void => void warnings.push({ code, message });
 
-  // ── Monitoring-only adapter ─────────────────────────────────────────────────
-  // First, because it is the answer to "could this job ever run here?": the
-  // adapter only reads telemetry. Everything below would describe a start that
-  // cannot exist, so it is the one reason the operator must read first.
+  // A missing input blocks the entire row. Keep independent printer reasons.
+  if (task.missingFile) block("no_file", NO_FILE_MESSAGE);
   if (printer.jobsSupported === false) {
     block(
       "monitoring_only",
@@ -432,7 +433,7 @@ export function evaluateCompatibility(
   }
 
   // ── Slicing readiness ─────────────────────────────────────────────────────────
-  if (task.needsSlicing) {
+  if (task.needsSlicing && !task.missingFile) {
     if (!evidence.readySliceVariant) {
       if (!evidence.runtimeAvailable) {
         block("slicing_unavailable", "OrcaSlicer runtime недоступен — модель нельзя подготовить");

@@ -6,6 +6,7 @@ import { esc } from "../../util.js";
 import { chip, panel } from "../../shared/chips.js";
 import { fmtDate, fmtDuration, fmtTime, isoToInput } from "../../shared/format.js";
 import { icon } from "../../shared/icons.js";
+import { missingFileHtml } from "../../shared/taskFile.js";
 
 const VERDICT = {
   compatible: { label: "совместимо", cls: "ok" },
@@ -33,6 +34,7 @@ export function queueHtml(state) {
 function queueRow(state, row, index) {
   const t = row.task;
   const entry = row.entry;
+  const missing = row.fileInfo?.kind === "missing";
   const tags = [];
   if (t.priority) tags.push(chip(`приоритет ${t.priority}`, "info"));
   if (t.pinnedPrinterId) tags.push(chip(`закреплён: ${esc(t.pinnedPrinterId)}`, "info"));
@@ -40,8 +42,14 @@ function queueRow(state, row, index) {
   if (t.unattendedAllowed) tags.push(chip("без присмотра оператора", "warn"));
   if (t.deadline) tags.push(chip(`дедлайн ${fmtDate(t.deadline)}`, "info"));
   if (t.notBefore) tags.push(chip(`не ранее ${fmtDate(t.notBefore)}`, "info"));
+  if (!missing && !tags.length) tags.push(`<span class="slice-hint">без ограничений</span>`);
 
-  const printerOpts = state.matrix.printers
+  const targets = state.matrix.printers.filter((p) => p.jobsSupported === true);
+  // A removed/monitoring target may still be pinned. A disabled selection is
+  // omitted from FormData until the operator explicitly changes or clears it.
+  const unavailable = t.pinnedPrinterId && !targets.some((p) => p.id === t.pinnedPrinterId)
+    ? `<option selected disabled>${esc(t.pinnedPrinterId)} · недоступен для печати</option>` : "";
+  const printerOpts = targets
     .map((p) => `<option value="${esc(p.id)}"${t.pinnedPrinterId === p.id ? " selected" : ""}>${esc(p.name)}</option>`)
     .join("");
 
@@ -63,15 +71,16 @@ function queueRow(state, row, index) {
             <button type="button" class="btn btn-sm" data-sch-action="toggle-edit">${icon("pencil")}<span>Параметры</span></button>
           </div>
         </div>
-        <div class="sch-tags">${tags.join("") || `<span class="slice-hint">без ограничений</span>`}</div>
-        <form class="sch-edit" data-sch-form="params" hidden>
+        ${missing ? missingFileHtml() : ""}
+        ${tags.length ? `<div class="sch-tags">${tags.join("")}</div>` : ""}
+        <form class="sch-edit" data-sch-form="params" data-task-version="${t.version}" data-pin="${esc(t.pinnedPrinterId || "")}" hidden>
           <label>Приоритет<input type="number" name="priority" value="${t.priority}" /></label>
           <label>Когда можно печатать<select name="dayNightPreference">
             ${["any", "day", "night"].map((v) => `<option value="${v}"${t.dayNightPreference === v ? " selected" : ""}>${DAYNIGHT[v]}</option>`).join("")}
           </select></label>
           <label>Не ранее<input type="datetime-local" name="notBefore" value="${isoToInput(t.notBefore)}" /></label>
           <label>Дедлайн<input type="datetime-local" name="deadline" value="${isoToInput(t.deadline)}" /></label>
-          <label>Закрепить принтер<select name="pin"><option value="">— не закреплять —</option>${printerOpts}</select></label>
+          <label>Закрепить принтер<select name="pin">${unavailable}<option value="">Не закреплять</option>${printerOpts}</select></label>
           <!-- Два РАЗНЫХ вопроса, и подписи обязаны это показывать. «Когда
                можно печатать» — время; «без присмотра» — можно ли выполнять
                печать в отсутствие оператора. Прежняя подпись «без присмотра
@@ -84,7 +93,6 @@ function queueRow(state, row, index) {
             <span class="slice-hint">(ночной запуск и автоочередь берут только такие задания)</span></label>
           <div class="sch-edit-actions">
             <button type="submit" class="btn btn-primary btn-sm">Сохранить</button>
-            ${t.pinnedPrinterId ? `<button type="button" class="btn btn-sm" data-sch-action="unpin">Снять закрепление</button>` : ""}
           </div>
         </form>
       </div>
@@ -95,6 +103,8 @@ export function addTaskHtml() {
   return `
     <form class="slice-panel slice-form" data-sch-form="add">
       <div class="slice-panel-head"><b>Добавить задание</b></div>
+      <p class="slice-hint">Форма добавит запись без файла. Название не связывает её с загрузками.
+        Для печати с файлом откройте <button type="button" class="btn btn-sm" data-goto="newprint">Новую печать</button>.</p>
       <div class="slice-grid">
         <label>Название<input type="text" name="title" required placeholder="Кронштейн v2" /></label>
         <label>Материал<input type="text" name="material" placeholder="PETG" /></label>
@@ -190,6 +200,7 @@ function matrixDetail(r, printers, colspan, expanded) {
           <b>${esc(r.title)}</b>
           <span class="slice-hint">почему на каждом принтере</span>
         </div>
+        ${r.results.some((res) => res.blockers?.some((b) => b.code === "no_file")) ? missingFileHtml({ showReason: false }) : ""}
         <div class="mx-cards">${cards}</div>
       </td>
     </tr>`;
@@ -259,14 +270,24 @@ const SEGMENT = {
 
 export function planHtml(state) {
   const plan = state.plan;
+  const active = state.plans?.find((p) => p.state === "ACTIVE");
+  const draft = plan?.plan.state === "DRAFT";
+  const canConfirm = draft && plan.canConfirm && plan.staleness?.stale === false && Number.isInteger(plan.plan.version);
   const controls = `
     <button type="button" class="btn btn-primary btn-sm" data-sch-action="recompute-all">${icon("refresh")}<span>Пересчитать рекомендации</span></button>
-    ${plan && plan.plan.state === "DRAFT"
-      ? `<button type="button" class="btn btn-ok btn-sm" data-sch-action="confirm" data-id="${esc(plan.plan.id)}">${icon("check")}<span>Подтвердить план вручную</span></button>`
+    ${canConfirm
+      ? `<button type="button" class="btn btn-ok btn-sm" data-sch-action="confirm" data-id="${esc(plan.plan.id)}" data-version="${plan.plan.version}">${icon("check")}<span>Подтвердить план вручную</span></button>`
       : ""}`;
 
+  const summary = plan?.plan.state === "ACTIVE" ? "" : panel("Действующий план", active
+    ? `<div class="sch-plan-status">${chip(`ревизия ${active.revision}`, "ok")}
+        <span>подтверждён ${fmtDate(active.confirmedAt || active.createdAt)}</span>
+        ${active.metadata?.staleReason ? `<span class="slice-warn">${esc(active.metadata.staleReason)}</span>` : ""}
+      </div>`
+    : `<span class="slice-hint">Подтверждённого плана нет. Для ручного запуска он не требуется.</span>`);
+
   if (!plan) {
-    return panel("Рекомендации планировщика",
+    return summary + panel("Рекомендации планировщика",
       `<div class="slice-empty">Рекомендаций ещё нет, Владыка. Повелите пересчитать — и я выстрою их из текущей очереди.</div>`,
       controls);
   }
@@ -279,11 +300,11 @@ export function planHtml(state) {
       : chip(`${esc(p.state)} · ревизия ${p.revision}`, "info");
   const confirmed = p.confirmedAt ? `<span class="slice-hint">подтверждён ${fmtDate(p.confirmedAt)}</span>` : "";
   const stale = plan.staleness && plan.staleness.stale
-    ? `<div class="slice-warn sch-stale-plan">${icon("warn")}План устарел: ${esc(plan.staleness.reason || "есть более новая рекомендация")} — пересчитайте, прежде чем подтверждать.</div>`
-    : "";
-  const generated = plan.generatedAt
-    ? `<span class="slice-hint">рассчитан ${fmtDate(plan.generatedAt)}</span>`
-    : "";
+    ? `<div class="slice-warn sch-stale-plan">${icon("warn")}План устарел. ${esc(plan.staleness.reason || "Исходные данные изменились")}. Пересчитайте рекомендации.</div>`
+    : draft && !canConfirm
+      ? `<div class="slice-warn sch-stale-plan">Нет назначений и допустимых переносов. Пересчитайте рекомендации.</div>`
+      : "";
+  const generated = `<span class="slice-hint">рассчитан ${fmtDate(plan.generatedAt || p.createdAt)}</span>`;
   const frozenUntil = plan.frozenUntil
     ? `<span class="slice-hint">заморожено до ${fmtTime(plan.frozenUntil)}</span>`
     : "";
@@ -296,8 +317,10 @@ export function planHtml(state) {
   const lanes = (plan.timeline || []).map((lane) => timelineLane(lane, explanations)).join("");
   const cards = (plan.assignments || []).map(assignmentCard).join("");
 
-  return panel("Рекомендации планировщика",
+  return summary + panel(draft ? "Предложение планировщика" : "Действующий план",
     `<div class="sch-plan-status">${stateChip}${confirmed}${generated}${frozenUntil}</div>
+     ${draft ? `<p class="slice-hint">Назначений в предложении — ${plan.assignments.length}. Заморожено — ${plan.frozen.length}.
+       ${active ? "Подтверждение заменит действующий план. " : ""}Печать не запустится. Для ручного запуска план не требуется.</p>` : ""}
      ${stale}
      ${legendHtml()}
      <div class="sch-lanes">${lanes || `<div class="slice-empty">В конфигурации фермы нет принтеров — линии строить не из чего.</div>`}</div>

@@ -1,5 +1,6 @@
 import { $, esc, emptyRow, emptyState } from "../util.js";
 import { badge } from "../shared/chips.js";
+import { missingFileHtml } from "../shared/taskFile.js";
 import { fmtLeft } from "../shared/format.js";
 import { icon } from "../shared/icons.js";
 import { isBusy, progressBarHtml, progressPercentText } from "./printerView.js";
@@ -124,7 +125,7 @@ export function queueJobStatus(job, readiness = null, readinessFailed = false) {
   // существовало вовсе, и первый выдавался за него — зелёное «готово к
   // запуску» стояло рядом с заданием, у которого не было ни одного пригодного
   // принтера.
-  if (readiness && !reason) {
+  if (readiness && (!reason || readiness.primaryProblem?.code === "NO_FILE")) {
     if (readiness.state === "ready") {
       return {
         key: "ready",
@@ -157,7 +158,7 @@ export function queueJobStatus(job, readiness = null, readinessFailed = false) {
         row: "row-blocked",
         blocked: true,
         reason: readiness.summary,
-        detail: "",
+        detail: reason !== readiness.summary ? reason : "",
         actionLabel: "Разобраться"
       };
     }
@@ -255,6 +256,7 @@ export function queueRow(job, printers, readiness = null, readinessFailed = fals
         <div class="row-sub">${esc(queueJobSubtitle(job, printers))}</div>
         ${st.reason ? `<p class="row-reason">${icon(st.key === "blocked" ? "blocked" : "warn")}<span>${esc(st.reason)}</span></p>` : ""}
         ${st.detail ? `<p class="row-detail">${esc(st.detail)}</p>` : ""}
+        ${readiness?.primaryProblem?.code === "NO_FILE" ? missingFileHtml({ showReason: false }) : ""}
       </div>
       <span class="badge ${st.badge}">${esc(st.label)}</span>
       <button class="btn btn-sm ${st.key === "ready" ? "btn-primary" : ""}"

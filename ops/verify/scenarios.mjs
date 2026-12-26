@@ -609,7 +609,9 @@ async function main() {
     check(arm.status === 409, "the rule cannot be switched on", arm.json);
     const tick = await api("POST", "/api/automations/auto-queue/tick", {});
     check(tick.status === 409, "a pass cannot be forced", tick.json);
-    await ok("POST", `/api/print/scheduler/tasks/${state.taskF2}/params`, { unattendedAllowed: true });
+    await ok("POST", `/api/print/scheduler/tasks/${state.taskF2}/params`, {
+      expectedVersion: (await task(state.taskF2)).task.version, unattendedAllowed: true
+    });
     for (const p of ["k2a", "k2b"]) await ok("POST", `/api/printers/${p}/bed/clear`, { confirmation: "part_removed", note: "e2e" });
     const before = (await startsOf("k2a")) + (await startsOf("k2b"));
     await sleep(25_000);
@@ -677,7 +679,9 @@ async function auto() {
     const allowed = await upload("e2e-auto-allowed.gcode", gcode("Creality K2", "auto-allowed"));
     await analysed(allowed.artifact.id);
     await ok("POST", `/api/print/tasks/${allowed.task.id}/enqueue`, {});
-    await ok("POST", `/api/print/scheduler/tasks/${allowed.task.id}/params`, { unattendedAllowed: true });
+    await ok("POST", `/api/print/scheduler/tasks/${allowed.task.id}/params`, {
+      expectedVersion: (await task(allowed.task.id)).task.version, unattendedAllowed: true
+    });
 
     const before = (await startsOf("k2a")) + (await startsOf("k2b"));
     const armed = await ok("POST", "/api/automations/auto-queue/toggle", { on: true });

@@ -108,7 +108,7 @@ export class QueueCommands {
   ): Assignment {
     const printer = printerId.trim();
     if (!printer) throw new ValidationError("Не указан принтер для назначения");
-    this.ctx.assertPrinterConfigured(printer);
+    this.ctx.assertJobTarget(printer);
 
     return this.store.transaction(() => {
       const repos = this.store.repositories;

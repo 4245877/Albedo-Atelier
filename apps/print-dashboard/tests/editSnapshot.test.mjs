@@ -68,7 +68,19 @@ test("a deleted/dispatched task makes the open form stale too", () => {
   assert.equal(isSnapshotStale(snap, null), true);
 });
 
-test("a form without a snapshot sends no expectedVersion (server applies last-write)", () => {
+test("a form without a snapshot cannot invent a version", () => {
   const payload = paramsPayload(null, { priority: 1 });
   assert.equal("expectedVersion" in payload, false);
+});
+
+test("only an explicit change sends the pin alongside the original task version", () => {
+  const snapshot = createSnapshot({ id: "a", version: 7, pinnedPrinterId: "k2" });
+  for (const pin of ["k2", undefined]) assert.ok(!("pinnedPrinterId" in paramsPayload(snapshot, { pin })));
+  assert.equal(paramsPayload(snapshot, { pin: "" }).pinnedPrinterId, null);
+  const changed = paramsPayload(snapshot, { pin: "a1", priority: "5" });
+  assert.equal(changed.pinnedPrinterId, "a1");
+  assert.equal(changed.priority, 5);
+  assert.equal(changed.expectedVersion, 7);
+  const hint = createSnapshot({ id: "a", version: 8, targetPrinter: "k2", pinnedPrinterId: null });
+  assert.ok(!("pinnedPrinterId" in paramsPayload(hint, { pin: "" })));
 });

@@ -322,7 +322,7 @@ const API = {
     runtime: { available: true },
     profileCounts: { active: 17, quarantined: 0, invalid: 0, total: 17 },
     missingParents: [],
-    coverage: printers.map((p) => ({ printerId: p.id, printerName: p.name, model: p.model, printerClass: null, hasAnyProfile: true, hasActiveProfile: true, activeProfileName: p.name }))
+    coverage: printers.map((p) => ({ printerId: p.id, jobsSupported: true, printerName: p.name, model: p.model, printerClass: null, hasAnyProfile: true, hasActiveProfile: true, activeProfileName: p.name }))
   },
   "/api/print/slicing/profile-sets": { sets },
   "/api/print/history": { entries: history, nextCursor: null },

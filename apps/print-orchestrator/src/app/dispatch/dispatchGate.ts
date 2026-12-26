@@ -1,4 +1,4 @@
-import type { Artifact, PrintTask } from "../../domain/print/types";
+export { resolveDispatchFile } from "../../domain/print/taskFile";
 import {
   hardBlockers,
   type EligibilityReason,
@@ -47,17 +47,6 @@ export function remainingBlockers(
   return result.reasons.filter(
     (r) => r.severity === "blocker" && (hard.has(r.code) || !overridden.has(r.code))
   );
-}
-
-/** The on-device file a dispatch would start: the task's file hint first, then the artifact locator. */
-export function resolveDispatchFile(task: PrintTask, artifact: Artifact | null): string | null {
-  // The task's `metadata.file` is the on-device path in every flow (legacy add,
-  // import, scheduler); an artifact's `source` doubles as the on-device path
-  // only for legacy name-only artifacts (content-addressed blobs use keys).
-  const metaFile = task.metadata.file;
-  if (typeof metaFile === "string" && metaFile.trim()) return metaFile.trim();
-  if (artifact && artifact.sha256 === null && artifact.source) return artifact.source;
-  return null;
 }
 
 export type { DispatchMode, DispatchEligibility };

@@ -100,9 +100,12 @@ export function runtimeHtml(state) {
   // неактивные — карантин/невалидные (предупреждение: активного покрытия нет) ≠
   // активен. Проверять только hasAnyProfile нельзя: принтер с единственным
   // карантинным профилем выглядел бы «покрытым», хотя набор для него не утвердить.
-  const missingCov = (r.coverage || []).filter((c) => !c.hasAnyProfile);
-  const inactiveCov = (r.coverage || []).filter((c) => c.hasAnyProfile && !c.hasActiveProfile);
+  const targets = (r.coverage || []).filter((c) => c.jobsSupported);
+  const observers = (r.coverage || []).filter((c) => c.jobsSupported === false);
+  const missingCov = targets.filter((c) => !c.hasAnyProfile);
+  const inactiveCov = targets.filter((c) => c.hasAnyProfile && !c.hasActiveProfile);
   const coverage = [
+    observers.length ? `<div class="slice-hint">Только наблюдение, профиль не требуется · ${observers.map((c) => esc(c.printerName)).join(", ")}</div>` : "",
     missingCov.length
       ? `<div class="slice-block">${icon("blocked")}Нет профиля принтера для: ${missingCov.map((c) => esc(c.printerName)).join(", ")}</div>`
       : "",
@@ -250,7 +253,7 @@ export function createSetHtml(state) {
   if (!active(processes).length) missingActive.push("печать");
   if (!active(filaments).length) missingActive.push("филамент");
 
-  const coverage = (state.runtime && state.runtime.coverage) || [];
+  const coverage = (state.runtime?.coverage || []).filter((c) => c.jobsSupported);
   const { printers, classes } = targetOptions(coverage);
   const printerOpts = printers
     .map(

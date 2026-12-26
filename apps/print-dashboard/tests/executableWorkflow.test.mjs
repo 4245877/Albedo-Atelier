@@ -228,6 +228,7 @@ test("кнопка запуска есть у каждой строки, а не
 /* ── Карточка задания ────────────────────────────────────────── */
 
 const CHAIN = {
+  fileInfo: { kind: "executable", path: "bracket-2e515f1e.gcode" },
   task: {
     id: "tsk_1",
     title: "bracket.gcode",
@@ -276,7 +277,7 @@ test("карточка задания показывает всю цепочку
   // такой же ответ на «почему не печатает», как и любой другой.
   assert.match(html, /файл на принтер не передавался/);
   assert.match(html, /запуск не отправлялся/);
-  assert.match(html, /не требовался — файл уже исполнимый/);
+  assert.match(html, /Готовый G-code, нарезка не требуется/);
   assert.match(html, /Можно запустить/);
   assert.match(html, /data-task-launch/);
 });
