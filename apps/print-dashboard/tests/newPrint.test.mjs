@@ -52,6 +52,50 @@ test("the file decides the path: a model is sliced, a G-code goes as it is, an u
   assert.equal(fileHold(STL), null);
 });
 
+test("class approval is limited to the printers accepted by the server", () => {
+  const partial = { ...SETS[1], compatiblePrinterIds: ["other"] };
+  assert.deepEqual(recipesFor([partial], K2), []);
+  assert.deepEqual(recipesFor([partial], { ...K2, printerId: "other" }), [partial]);
+});
+
+test("a queued file leads to launch checks even without a local slice or recipe", () => {
+  const item = { ...STL, status: { next: { kind: "queued", taskId: "current" } } };
+  const snapshot = data({ items: [item], sets: [] });
+  const flow = resolveFlow({ artifactId: item.artifact.id, printerId: A1.printerId, taskId: "old" }, snapshot);
+  assert.equal(flow.taskId, "current");
+  const html = newPrintHtml({ flow, data: snapshot });
+  assert.match(html, /data-np-action="launch".*Открыть проверку запуска/);
+  assert.doesNotMatch(html, /data-np-action="(slice|enqueue|promote)"/);
+});
+
+test("an unsuccessful slice can be retried and a different model's result is ignored", () => {
+  const variant = { id: "v", sourceArtifactId: STL.artifact.id, state: "failed", error: "Не удалось нарезать" };
+  const snapshot = data({ variants: [variant] });
+  const selection = { artifactId: STL.artifact.id, printerId: K2.printerId, setId: "set_k2", variantId: "v" };
+  const html = newPrintHtml({ flow: resolveFlow(selection, snapshot), data: snapshot });
+  assert.match(html, /Не удалось нарезать/);
+  assert.match(html, /data-np-action="slice-again"/);
+  assert.doesNotMatch(html, /data-np-action="promote"/);
+  assert.equal(resolveFlow({ ...selection, artifactId: GCODE.artifact.id }, snapshot).variant, null);
+});
+
+test("changing plate or scale on the same source requires a fresh result, keeping the recipe", () => {
+  const sel = { artifactId: STL.artifact.id, printerId: K2.printerId, setId: "set_k2", variantId: "v" };
+  const variants = [{ id: "v", state: "ready", outputArtifactId: "out" }];
+  for (const [status, original, changed] of [
+    [{ plates: { selectedIndex: 2 } }, { plateIndex: 2 }, { plateIndex: 1 }],
+    [{ scale: { units: "cm", scaleFactor: 1 } }, { units: "cm", scaleFactor: 1 }, { units: "mm", scaleFactor: 1 }],
+    [{ scale: { scaleFactor: 10 } }, { scaleFactor: 10 }, { scaleFactor: 1 }]
+  ]) {
+    const snapshot = data({ variants, items: [{ ...STL, status: { ...STL.status, ...status } }] });
+    assert.equal(resolveFlow({ ...sel, ...original }, snapshot).current, "result");
+    const flow = resolveFlow({ ...sel, ...changed }, snapshot);
+    assert.equal(flow.variant, null);
+    assert.equal(flow.current, "slice");
+    assert.equal(flow.set.id, sel.setId);
+  }
+});
+
 test("recipes for a printer: approved and not blocked, bound to it or to its class (as the server compares)", () => {
   assert.deepEqual(recipesFor(SETS, K2).map((s) => s.id), ["set_k2", "set_class"]);
   assert.deepEqual(recipesFor(SETS, A1), []);
@@ -105,8 +149,8 @@ test("an already-sliced file skips recipe, slicing and result", () => {
     [["file", "done"], ["printer", "done"], ["recipe", "skipped"], ["slice", "skipped"], ["result", "skipped"], ["launch", "current"]]
   );
   const html = newPrintHtml({ flow, data: data(), ui: {} });
-  assert.match(html, /Поставить в очередь и запустить/);
-  assert.match(html, /Ручная печать не требует утверждать план/);
+  assert.match(html, /data-np-action="enqueue".*Добавить в очередь/);
+  assert.doesNotMatch(html, /data-np-action="launch"/);
   assert.doesNotMatch(html, /data-np-step="recipe"/);
 });
 

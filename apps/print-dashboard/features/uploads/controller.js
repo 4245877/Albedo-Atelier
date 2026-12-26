@@ -7,6 +7,8 @@
    (renderBoard его не трогает). Разметка элементов — view.js.
    ═══════════════════════════════════════════════════════════════ */
 
+import { gotoSection } from "../../nav.js";
+import { artifactNames } from "../../shared/format.js";
 import { UNIT_CHOICES } from "./units.js";
 import { apiDelete, apiGet, apiPost, uploadArtifact } from "../../api.js";
 import { confirmAction, createFocusTrap } from "../../shared/dialog.js";
@@ -397,7 +399,25 @@ async function syncExisting() {
   items = kept;
   for (const row of byId.values()) items.push(toItem(row));
 
+  const panel = $("#uploads");
+  const id = panel.dataset.requestedArtifact;
+  const requested = id && items.find((item) => item.artifact?.id === id);
+  if (requested) {
+    listCollapsed = false;
+    detailPrefs.set(requested.key, true);
+  }
   render();
+  if (id && isSectionVisible("uploads")) {
+    delete panel.dataset.requestedArtifact;
+    const card = requested && document.querySelector(`[data-upload="${cssEscape(requested.key)}"]`);
+    if (card) {
+      card.tabIndex = -1;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: "center" });
+    } else {
+      toast("Владыка, этого файла больше нет в библиотеке. Выберите другой или загрузите его заново.", "toast-danger");
+    }
+  }
   if (hasActiveAnalysis()) ensurePolling();
 }
 
@@ -829,8 +849,13 @@ function render() {
   // не растёт, и кнопки соседних разделов остаются в пределах экрана.
   box.classList.toggle("is-scrollable", items.length > INLINE_ITEMS);
 
+  const names = artifactNames(items);
   list.innerHTML = items
-    .map((it) => itemHtml(it, { detailsOpen: detailsOpenFor(it), plateView: plateViewPrefs.get(it.key) ?? null }))
+    .map((it) => itemHtml(it, {
+      displayName: names.get(it.artifact?.id),
+      detailsOpen: detailsOpenFor(it),
+      plateView: plateViewPrefs.get(it.key) ?? null
+    }))
     .join("");
 }
 
@@ -838,6 +863,7 @@ function renderItem(item) {
   const el = document.querySelector(`[data-upload="${cssEscape(item.key)}"]`);
   if (el) {
     el.outerHTML = itemHtml(item, {
+      displayName: item.artifact && artifactNames(items).get(item.artifact.id),
       detailsOpen: detailsOpenFor(item),
       plateView: plateViewPrefs.get(item.key) ?? null
     });
@@ -896,8 +922,7 @@ document.addEventListener("click", (e) => {
   const toSlicing = e.target.closest("[data-goto-slicing]");
   if (toSlicing) {
     e.preventDefault();
-    document.querySelector('[data-goto="slicing"]')?.click();
-    document.getElementById("slicing")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    gotoSection("slicing", { artifactId: toSlicing.dataset.gotoSlicing });
     return;
   }
   const remove = e.target.closest("[data-delete-artifact]");

@@ -1,7 +1,7 @@
 /* ── Browser smoke: «Новая печать» от файла до окна запуска ──────
    Проходит весь путь мастера в НАСТОЯЩЕМ браузере против mock-сервера:
    файл → принтер → рецепт (единственный — выбирается сам) → нарезка →
-   «Это и печатаем» → окно запуска, открытое сразу на выбранном принтере.
+   «Добавить в очередь» → окно запуска, открытое сразу на выбранном принтере.
 
    Проверяется то, чего не видит чистая функция: контроллер действительно
    ходит в те маршруты, что и остальные разделы, переходы шагов срабатывают от
@@ -55,6 +55,8 @@ const version = await probeCdp();
 
 test("«Новая печать»: файл → принтер → рецепт → нарезка → результат → окно запуска", { skip: version ? false : `no CDP browser at ${CDP_URL}` }, async () => {
   const f = farm();
+  const twin = { ...f.stl, artifact: { ...f.stl.artifact, id: "twin_stl" } };
+  let removed = false;
   const mock = await startMockServer({
     api: {
       "/api/print/slicing/runtime": {
@@ -67,14 +69,17 @@ test("«Новая печать»: файл → принтер → рецепт 
         sets: [{ id: "set_k2", name: "K2 · PETG", approved: true, validation: "valid", printerId: "creality-k2", printerClass: null, warnings: [], blockers: [] }]
       }
     },
-    handle: (req, key) => {
+    async handle(req, key) {
       if (req.method === "GET" && key === "/api/print/artifacts") {
-        return { status: 200, body: { artifacts: f.sliced ? [f.output, f.stl] : [f.stl] } };
+        return { status: 200, body: { artifacts: removed ? [twin] : f.sliced ? [f.output, twin, f.stl] : [twin, f.stl] } };
       }
       if (req.method === "GET" && key === "/api/print/slicing/variants") {
         return { status: 200, body: { variants: f.sliced ? [f.variant] : [] } };
       }
       if (req.method === "POST" && key === "/api/print/slicing/slice") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        f.sentId = JSON.parse(body).artifactId;
         f.sliced = true;
         return { status: 200, body: { ok: true, variant: f.variant } };
       }
@@ -122,6 +127,7 @@ test("«Новая печать»: файл → принтер → рецепт 
     // 1 · file
     await waitFor("Boolean(document.querySelector('[data-np-action=\"pick-file\"]'))", "the file list");
     await click('[data-np-action="pick-file"][data-id="art_stl"]');
+    assert.match(await evalValue("document.querySelector('#newprint-body').innerText"), /cube\.stl · art_stl/);
     // 2 · printer
     await waitFor("Boolean(document.querySelector('[data-np-action=\"pick-printer\"]'))", "the printer list");
     await click('[data-np-action="pick-printer"][data-id="creality-k2"]');
@@ -133,18 +139,27 @@ test("«Новая печать»: файл → принтер → рецепт 
     await click('[data-np-action="promote"]');
     // 6 · launch, with the printer chosen on step 2
     await waitFor("Boolean(document.querySelector('[data-np-action=\"launch\"]'))", "the launch step");
+    assert.ok(!mock.requests.some((r) => r.path.startsWith("/api/print/launch/")), "adding to the queue is a separate step");
     await click('[data-np-action="launch"]');
     await waitFor("Boolean(document.querySelector('#modal-content'))", "the launch window");
     await new Promise((r) => setTimeout(r, 500));
 
     const slice = mock.requests.find((r) => r.method === "POST" && r.path === "/api/print/slicing/slice");
     assert.ok(slice, "the wizard sliced through the same API the slicing section uses");
+    assert.equal(f.sentId, "art_stl");
     assert.ok(f.promoted, "and queued the verified result");
     const launch = mock.requests.find((r) => r.method === "GET" && r.path === "/api/print/launch/task_stl");
     assert.ok(launch, "the launch window loaded the task");
     assert.match(launch.query, /printer=creality-k2/, "with the printer chosen on the way");
+    assert.ok(!mock.requests.some((r) => r.method === "POST" && r.path.startsWith("/api/print/launch/")), "checking never starts a print");
     // No plan was built or confirmed for a manual print.
     assert.ok(!mock.requests.some((r) => r.path.startsWith("/api/print/scheduler/plans")), "no plan was involved");
+    await click(".modal-x");
+    removed = true;
+    await evalValue("document.dispatchEvent(new Event('artifact-analysis-completed'))");
+    await waitFor("document.querySelector('#newprint-body').innerText.includes('больше нет в библиотеке')", "lost selection");
+    assert.equal(await evalValue("document.querySelector('[data-np-action=pick-file]')?.dataset.id"), "twin_stl");
+    assert.equal(await evalValue("!!document.querySelector('[data-np-action=pick-printer]')"), false);
     assert.deepEqual(cdp.exceptions, [], "no uncaught page errors");
   } finally {
     cdp.close();

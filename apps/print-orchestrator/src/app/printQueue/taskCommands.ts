@@ -10,6 +10,10 @@ import type {
 } from "../../domain/print/types";
 import type { PrintTaskState } from "../../domain/print/types";
 import { PREPARABLE_TASK_STATES } from "../../domain/print/draftTask";
+import { readModelScale, resolveSliceScale } from "../../domain/print/modelScale";
+import { evaluateSliceScale, readPinnedSliceScale } from "../../domain/slicing/sliceScaleProvenance";
+import { matchesSlicePlate, resolvePlateForSlice } from "../slicing/slicePlate";
+import { readSourceGeometry } from "../slicing/sourceGeometry";
 import { evaluateSliceOutput } from "../../domain/slicing/outputGate";
 import {
   buildDeviceFileName,
@@ -527,6 +531,25 @@ export class TaskCommands {
         throw new JobError(
           `Задание «${task.title}» в состоянии «${task.state}» — постановка слайса в очередь недоступна`
         );
+      }
+
+      // A fresh promotion can come from the history or a batch, long after
+      // preparation. Do not rebind an obsolete result to the current model.
+      if (task.sliceVariantId !== variant.id && !variant.metadata.reprintOf) {
+        const source = repos.artifacts.getById(variant.sourceArtifactId);
+        if (!source) throw new JobError("Исходная модель недоступна");
+        const sourceAnalysis = repos.artifactAnalyses.latestForArtifact(source.id);
+        const geometry = readSourceGeometry(sourceAnalysis);
+        const plate = resolvePlateForSlice(source, sourceAnalysis, geometry.plateCount);
+        if ("blocked" in plate) throw new JobError(plate.blocked.message);
+        if (!matchesSlicePlate(variant, plate.plate)) {
+          throw new JobError("Пластина не совпадает с нарезкой. Нарежьте выбранную пластину заново.");
+        }
+        const scale = evaluateSliceScale({
+          pinned: readPinnedSliceScale(variant),
+          current: resolveSliceScale(geometry.fileDeclaresUnit, readModelScale(source))
+        });
+        if (scale.mismatch) throw new JobError(scale.reason!);
       }
 
       // Re-pointing a task that is already bound to a *different* variant would

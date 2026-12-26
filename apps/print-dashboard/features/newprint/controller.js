@@ -14,7 +14,7 @@ import { $, esc, toast } from "../../util.js";
 import { isSectionVisible, subscribePrintChanges } from "../../shared/changes.js";
 import { BATCH_RESET, BATCH_RESETS, pruneBatchSelection, resolveBatchFlow, toggleBatchFile } from "./batch.js";
 import { batchHtml } from "./batchView.js";
-import { fileKind, isSlicing, recipesFor, resolveFlow } from "./model.js";
+import { isSlicing, recipesFor, resolveFlow, sliceSource } from "./model.js";
 import { newPrintHtml } from "./view.js";
 
 const SELECTION_KEY = "albedo-newprint";
@@ -131,7 +131,10 @@ async function load() {
 
 function reconcileSelection() {
   const ids = new Set(data.items.map((it) => it.artifact.id));
-  if (selection.artifactId && !ids.has(selection.artifactId)) select(RESETS.file);
+  if (selection.artifactId && !ids.has(selection.artifactId)) {
+    select(RESETS.file);
+    ui.missing = true;
+  }
   const batchPatch = pruneBatchSelection(selection, ids);
   if (batchPatch) select(batchPatch);
 }
@@ -191,6 +194,7 @@ function readSelection() {
 }
 
 function select(patch) {
+  if ("artifactId" in patch) ui.missing = false;
   selection = { ...selection, ...patch };
   try {
     sessionStorage.setItem(SELECTION_KEY, JSON.stringify(selection));
@@ -213,7 +217,7 @@ const RESETS = {
 function wireDelegates(body) {
   body.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-np-action]");
-    if (!btn || btn.disabled) return;
+    if (!btn || btn.disabled || ui.busy) return;
     const action = btn.dataset.npAction;
     const id = btn.dataset.id;
     if (action === "mode-batch") return pick({ ...RESETS.file, ...BATCH_RESET, mode: "batch" });
@@ -231,7 +235,12 @@ function wireDelegates(body) {
     if (action === "slice") return void run(slice);
     if (action === "slice-again") return void run(sliceAgain);
     if (action === "promote") return void run(promote);
-    if (action === "launch") return void run(launch);
+    if (action === "enqueue") return void run(async () => {
+      const taskId = await enqueueReadyFile(flowNow());
+      select({ taskId });
+      toast("Задание в очереди. Печать не запущена.", "toast-ok");
+    });
+    if (action === "launch") return launch();
     // ── пакет
     if (action === "batch-units") return void run(confirmBatchUnits);
     if (action === "batch-files-done") return pick({ filesConfirmed: true });
@@ -311,15 +320,21 @@ async function reanalyze() {
 
 async function slice() {
   const flow = resolveFlow(selection, data);
-  if (!flow.item || !flow.set || !flow.printer) return;
-  const res = await apiPost("/api/print/slicing/slice", {
+  const res = await requestSlice(flow, selection.previousTaskId);
+  select({ ...sliceSource(flow.item), variantId: res.variant.id, taskId: null });
+}
+
+export function requestSlice(flow, previousTaskId) {
+  if (!flow.item || flow.kind !== "model" || flow.hold || !flow.set || !flow.printer) {
+    throw new Error("Проверьте модель, принтер и набор профилей");
+  }
+  return apiPost("/api/print/slicing/slice", {
     artifactId: flow.item.artifact.id,
     profileSetId: flow.set.id,
     targetPrinterId: flow.printer.printerId,
     // Подготовка «заново» из истории называет печать, которую повторяет.
-    ...(selection.previousTaskId ? { previousTaskId: selection.previousTaskId } : {})
+    ...(previousTaskId ? { previousTaskId } : {})
   });
-  select({ variantId: res.variant.id, taskId: null });
 }
 
 async function sliceAgain() {
@@ -334,28 +349,21 @@ async function promote() {
   if (!flow.variant) return;
   const res = await apiPost(`/api/print/slicing/variants/${encodeURIComponent(flow.variant.id)}/promote`, {});
   select({ taskId: res.task.task.id });
-  toast("Задание в очереди — осталось запустить", "toast-ok");
+  toast("Задание в очереди. Печать не запущена.", "toast-ok");
 }
 
-async function launch() {
-  const flow = resolveFlow(selection, data);
-  let taskId = selection.taskId;
-  if (!taskId && fileKind(flow.item) === "print") {
-    // Уже нарезанный файл: в очередь его ставит сервер (проверка анализа и
-    // подтверждённого чтения замечаний — там), а не этот экран.
-    const existing = flow.item.task;
-    if (existing && existing.state === "QUEUED") {
-      taskId = existing.id;
-    } else {
-      const draft = (flow.item.status && flow.item.status.next && flow.item.status.next.taskId) || (existing && existing.id);
-      if (!draft) throw new Error("у файла нет задания — загрузите его заново");
-      const res = await apiPost(`/api/print/tasks/${encodeURIComponent(draft)}/enqueue`, {});
-      taskId = res.task.task.id;
-    }
-    select({ taskId });
+export async function enqueueReadyFile(flow) {
+  const next = flow.item?.status?.next;
+  if (flow.kind !== "print" || flow.hold || !flow.printer || next?.kind !== "enqueue" || !next.taskId) {
+    throw new Error("Обновите данные и проверьте состояние файла");
   }
-  if (!taskId) return;
-  openLaunchModal(taskId, { printerId: flow.printer ? flow.printer.printerId : null });
+  const res = await apiPost(`/api/print/tasks/${encodeURIComponent(next.taskId)}/enqueue`, {});
+  return res.task.task.id;
+}
+
+function launch() {
+  const flow = flowNow();
+  if (flow.taskId && flow.printer) openLaunchModal(flow.taskId, { printerId: flow.printer.printerId });
 }
 
 // ── Пакет ───────────────────────────────────────────────────────────────────
@@ -395,7 +403,8 @@ async function sliceBatch() {
     if (item.ok) variants[item.artifactId] = item.variant.id;
     else refused[item.artifactId] = item.error;
   }
-  select({ batchId: res.batch.batchId, variants, refused, tasks: {}, queued: false });
+  const sources = Object.fromEntries(flow.ready.map((it) => [it.artifact.id, sliceSource(it)]));
+  select({ batchId: res.batch.batchId, variants, sources, refused, tasks: {}, queued: false });
   const bad = Object.keys(refused).length;
   toast(
     bad > 0 ? `Нарезка запущена; не принято моделей: ${bad} — причины в списке` : "Нарезка пакета запущена",

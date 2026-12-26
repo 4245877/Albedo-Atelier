@@ -33,8 +33,8 @@ const SLICING_STEPS = new Set(["recipe", "slice", "result"]);
 export function fileKind(item) {
   const analysis = item && item.analysis;
   if (!analysis || analysis.state !== "ready") return null;
+  if (item.status?.executable) return "print";
   if (analysis.verdict === "needs_preparation") return "model";
-  if (item.status && item.status.executable) return "print";
   return null;
 }
 
@@ -48,6 +48,7 @@ export function fileHold(item) {
   if (!item) return null;
   const next = item.status && item.status.next;
   if (!next) return null;
+  if (next.kind === "in_progress") return { kind: "in_progress", text: next.explanation };
   if (next.kind === "wait") return { kind: "wait", text: next.explanation };
   if (next.kind === "blocked") return { kind: "blocked", text: next.explanation };
   if (next.kind === "reanalyze") return { kind: "reanalyze", text: next.explanation };
@@ -74,7 +75,8 @@ export function recipesFor(sets, printer) {
     (s) =>
       s.approved === true &&
       s.validation !== "blocked" &&
-      (s.printerId === printer.printerId || (cls !== "" && normClass(s.printerClass) === cls))
+      (!s.compatiblePrinterIds || s.compatiblePrinterIds.includes(printer.printerId)) &&
+      (s.printerId === printer.printerId || (!s.printerId && cls !== "" && normClass(s.printerClass) === cls))
   );
 }
 
@@ -120,6 +122,24 @@ export function printerStateNote(view) {
 
 const VARIANT_RUNNING = new Set(["pending", "running"]);
 
+// Plate and scale can change without changing the artifact ID.
+export function sliceSource(item) {
+  return {
+    plateIndex: item?.status?.plates?.selectedIndex ?? null,
+    units: item?.status?.scale?.units ?? null,
+    scaleFactor: item?.status?.scale?.scaleFactor ?? null
+  };
+}
+
+export function selectedVariant(sel, item, variants) {
+  if (!sel.variantId || !item) return null;
+  if (Object.entries(sliceSource(item)).some(([key, value]) => value !== (sel[key] ?? null))) return null;
+  return (variants || []).find((v) => v.id === sel.variantId &&
+    (!v.sourceArtifactId || v.sourceArtifactId === item.artifact.id) &&
+    (!v.profileSetId || v.profileSetId === sel.setId) &&
+    (!v.targetPrinterId || v.targetPrinterId === sel.printerId)) || null;
+}
+
 /**
  * Состояние всего пути — что сделано, где мы, что дальше.
  *
@@ -139,14 +159,16 @@ export function resolveFlow(selection, data) {
   // Только нарезка, запущенная на этом пути. Старый вариант того же файла
   // принадлежит своему (возможно, уже закрытому) заданию и в очередь не встанет;
   // повтор той же нарезки сервер отдаёт из кэша мгновенно.
-  const variant = (sel.variantId && (data.variants || []).find((v) => v.id === sel.variantId)) || null;
-  const taskId = sel.taskId || null;
+  const variant = selectedVariant(sel, item, data.variants);
+  const next = item?.status?.next;
+  const taskId = next?.kind === "queued" ? next.taskId : (variant || kind === "print" ? sel.taskId : null);
+  const skipSlicing = kind === "print" || (next?.kind === "queued" && (!variant || !set));
 
   const fileDone = Boolean(item && kind && !hold);
-  const printerDone = fileDone && Boolean(printer) && (kind !== "model" || recipes.length > 0);
-  const recipeDone = printerDone && (kind !== "model" || Boolean(set));
-  const sliceDone = recipeDone && (kind !== "model" || (variant !== null && !VARIANT_RUNNING.has(variant.state)));
-  const resultDone = sliceDone && (kind !== "model" || Boolean(taskId));
+  const printerDone = fileDone && Boolean(printer) && (skipSlicing || recipes.length > 0);
+  const recipeDone = printerDone && (skipSlicing || Boolean(set));
+  const sliceDone = recipeDone && (skipSlicing || Boolean(variant?.state === "ready" && variant.outputArtifactId));
+  const resultDone = sliceDone && (skipSlicing || Boolean(taskId));
   const done = {
     file: fileDone,
     printer: printerDone,
@@ -158,7 +180,7 @@ export function resolveFlow(selection, data) {
 
   let current = null;
   const steps = STEPS.map((step) => {
-    if (kind === "print" && SLICING_STEPS.has(step.id)) return { ...step, state: "skipped" };
+    if (skipSlicing && SLICING_STEPS.has(step.id)) return { ...step, state: "skipped" };
     if (done[step.id]) return { ...step, state: "done" };
     if (current === null) {
       current = step.id;
@@ -167,7 +189,7 @@ export function resolveFlow(selection, data) {
     return { ...step, state: "todo" };
   });
 
-  return { steps, current, item, kind, hold, printer, recipes, set, variant, taskId };
+  return { steps, current, item, kind, hold, printer, recipes, set, variant, taskId, skipSlicing };
 }
 
 /**
@@ -199,7 +221,8 @@ export function lastRecipeFor(artifactId, variants, sets, coverage) {
 /** Можно ли поставить вариант в очередь: сервер признал его готовым и проверенным. */
 export function variantPromotable(variant, outputAnalysis) {
   if (!variant || variant.state !== "ready" || !variant.outputArtifactId) return false;
-  return Boolean(outputAnalysis && outputAnalysis.state === "ready" && outputAnalysis.verdict === "schedulable");
+  return Boolean(!variant.blockers?.length && outputAnalysis?.state === "ready" &&
+    outputAnalysis.verdict === "schedulable" && !outputAnalysis.blockers?.length);
 }
 
 /** Варианты, за которыми надо следить опросом (нарезка ещё идёт). */

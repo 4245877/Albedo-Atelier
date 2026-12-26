@@ -56,6 +56,16 @@ export function registerSlicingRoutes(
 
   app.get("/slicing/profile-sets", async () => ({ sets: services.slicing.profiles.listSets() }));
 
+  app.get<{ Querystring: Record<string, string> }>("/slicing/profile-sets/preview", async ({ query }) =>
+    services.slicing.profiles.previewSet({
+      printerId: optionalString(query.printer),
+      printerClass: optionalString(query.printerClass),
+      machineRevisionId: optionalString(query.machine),
+      processRevisionId: optionalString(query.process),
+      filamentRevisionId: optionalString(query.filament)
+    })
+  );
+
   app.get<{ Params: { id: string } }>("/slicing/profile-sets/:id", async (request) => ({
     set: services.slicing.profiles.getSet(request.params.id)
   }));

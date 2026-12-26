@@ -4,6 +4,8 @@
    ровно ту логику, которую иначе пришлось бы дублировать между отрисовкой формы,
    валидацией отправки и опросом. */
 
+import { resolveFlow } from "../newprint/model.js";
+
 /** Различные непустые классы принтеров из coverage — значения для цели-класса. */
 export function distinctClasses(coverage) {
   const seen = new Set();
@@ -74,4 +76,22 @@ export function buildCreateSetPayload(data, targetType) {
  */
 export function nextPollMs({ busyVariants, hasErrors }, { fast, idle }) {
   return busyVariants || hasErrors ? fast : idle;
+}
+
+// The compact form uses exactly the wizard’s file checks, printer scope and
+// selected variant. A missing ID must never fall back to the first option.
+export function slicingFlow(state) {
+  return resolveFlow(state.selection, {
+    items: state.items, coverage: state.runtime?.coverage, sets: state.sets, variants: state.variants
+  });
+}
+
+export function changeSelection(state, patch) {
+  if (Object.entries(patch).every(([k, value]) => state.selection[k] === value)) return state.selection;
+  const selection = { ...state.selection, ...patch, variantId: null, taskId: null };
+  const flow = slicingFlow({ ...state, selection });
+  if (!flow.set && flow.kind === "model" && !("setId" in patch)) {
+    selection.setId = flow.recipes.length === 1 ? flow.recipes[0].id : null;
+  }
+  return selection;
 }

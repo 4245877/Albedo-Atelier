@@ -174,3 +174,19 @@ test("removing one batch source preserves the other queued prints", () => {
   assert.equal(next.queued, true, "the remaining task is still queued, not offered for duplicate promotion");
   assert.equal(pruneBatchSelection(next, new Set(["b"])), null);
 });
+
+test("same suffix and same name still distinguish files, a batch cannot promote a changed plate", () => {
+  const a = model("first-12345678", "pair.3mf");
+  const b = model("second-12345678", "pair.3mf");
+  b.status.plates = { selectedIndex: 2 };
+  const sel = {
+    artifactIds: [a.artifact.id, b.artifact.id], filesConfirmed: true, printerId: "k2", setId: "set_k2",
+    batchId: "batch", variants: { [b.artifact.id]: "v" }, sources: { [b.artifact.id]: { plateIndex: 1 } }
+  };
+  const d = data({ items: [a, b], variants: [{ id: "v", state: "ready", outputArtifactId: "out" }], outputs: [out("out")] });
+  const flow = resolveBatchFlow(sel, d);
+  assert.equal(flow.promotable.length, 0);
+  const html = batchHtml({ flow, data: d, ui: {} });
+  assert.match(html, /pair.3mf · first-12345678/);
+  assert.match(html, /pair.3mf · second-12345678/);
+});

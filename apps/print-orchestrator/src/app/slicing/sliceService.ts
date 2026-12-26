@@ -24,7 +24,7 @@ import { SliceRuntimeUnavailableError, type SliceRunner } from "../../infra/slic
 import type { StoreLogger } from "../../shared/logger";
 import type { ArtifactService } from "../artifacts/artifactService";
 import { assertPrintTarget, normalizeClass, setMembersOf, targetOf, type SlicerPrinterRef } from "./profileService";
-import { plateSizeRaw, resolvePlateForSlice, selectedPlateFor } from "./slicePlate";
+import { matchesSlicePlate, plateSizeRaw, resolvePlateForSlice, selectedPlateFor } from "./slicePlate";
 import { dimensionsOf, readSourceGeometry } from "./sourceGeometry";
 import { SLICE_SCALE_KEY, readPinnedSliceScale } from "../../domain/slicing/sliceScaleProvenance";
 import { BoundedWorkerPool } from "../../shared/boundedWorkerPool";
@@ -171,9 +171,9 @@ export class SliceService {
     // it, so a confirmation changed between queueing and slicing can neither
     // change what is cut nor poison the cache entry it is filed under.
     const scale = resolveSliceScale(readSourceGeometry(analysis).fileDeclaresUnit, readModelScale(artifact));
+    const plateKey = { plateIndex: plate?.index ?? null, plateSliceIndex: plate?.sliceIndex ?? null };
     const cacheKey = computeCacheKey({
-      plateIndex: plate?.index ?? null,
-      plateSliceIndex: plate?.sliceIndex ?? null,
+      ...plateKey,
       scaleFactor: scale.factor,
       sourceSha256: artifact.sha256 ?? artifact.id,
       machineResolvedSha256: machine.resolvedSha256 ?? machine.rawSha256,
@@ -217,7 +217,7 @@ export class SliceService {
     let cached: SliceVariant | null = null;
     if (!input.force) {
       const hit = repos.sliceVariants.findReadyByCacheKey(cacheKey);
-      if (hit?.outputArtifactId && this.cachedOutputStillReady(hit)) {
+      if (hit?.outputArtifactId && matchesSlicePlate(hit, plate) && this.cachedOutputStillReady(hit)) {
         const out = repos.artifacts.getById(hit.outputArtifactId);
         if (out?.source && (await this.storage.exists(out.source))) cached = hit;
       }
@@ -236,7 +236,7 @@ export class SliceService {
     const batchId = input.batchId?.trim() || null;
     const created = this.store.transaction(() => {
       const preparing = repos.tasks.findPreparableBySource(artifact.id);
-      const request = { artifact, set, cacheKey, orcaVersion, targetPrinterId, targetPrinterClass, scale, batchId };
+      const request = { artifact, set, cacheKey, orcaVersion, targetPrinterId, targetPrinterClass, scale, plateKey, batchId };
       if (cached) {
         const task = preparing ?? this.openPreparation(artifact, actor, input.previousTaskId ?? null);
         return { variant: this.createFromCache({ ...request, task }, cached, actor), queued: false };
@@ -252,7 +252,7 @@ export class SliceService {
           .listInFlightByCacheKey(cacheKey)
           .find(
             (v) =>
-              v.taskId === preparing.id &&
+              v.taskId === preparing.id && v.profileSetId === set.id && matchesSlicePlate(v, plate) &&
               v.targetPrinterId === targetPrinterId &&
               v.targetPrinterClass === targetPrinterClass
           );
@@ -287,6 +287,7 @@ export class SliceService {
         updatedAt: iso,
         version: 1,
         metadata: {
+          ...plateKey,
           [SLICE_SCALE_KEY]: { factor: scale.factor, reason: scale.reason },
           ...(batchId ? { batchId } : {})
         }
@@ -412,6 +413,7 @@ export class SliceService {
       targetPrinterId: string | null;
       targetPrinterClass: string | null;
       scale: { factor: number; reason: string };
+      plateKey: { plateIndex: number | null; plateSliceIndex: number | null };
       batchId?: string | null;
     },
     cached: SliceVariant,
@@ -448,6 +450,7 @@ export class SliceService {
       // unit has since been confirmed at that same factor.
       metadata: {
         cacheHitFrom: cached.id,
+        ...ctx.plateKey,
         [SLICE_SCALE_KEY]: { factor: ctx.scale.factor, reason: ctx.scale.reason },
         ...(ctx.batchId ? { batchId: ctx.batchId } : {})
       }
@@ -693,6 +696,10 @@ export class SliceService {
       return;
     }
     const plate = plateGate.plate;
+    if (!matchesSlicePlate(variant, plate)) {
+      this.block(variant.id, "plate_changed", "Выбор пластины изменился или не подтверждён для этой нарезки. Нарежьте модель заново.");
+      return;
+    }
 
     const current = resolveSliceScale(sourceGeometry.fileDeclaresUnit, readModelScale(artifact));
     // Cut with the factor pinned when the slice was requested — it is what the

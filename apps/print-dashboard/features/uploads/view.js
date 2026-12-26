@@ -28,7 +28,7 @@ const STATE_LABEL = {
    этого файла: при десятках моделей развёрнутые свойства у каждой растягивали
    раздел на тысячи пикселей, поэтому по умолчанию они свёрнуты (см. controller),
    а имя, статус, вердикт, находки и действия остаются на виду всегда. */
-export function itemHtml(item, { detailsOpen = false, plateView = null } = {}) {
+export function itemHtml(item, { detailsOpen = false, plateView = null, displayName } = {}) {
   const a = item.analysis;
   const format = a?.detectedFormat || guessFormat(item.name);
   const badge = statusBadge(item);
@@ -56,9 +56,9 @@ export function itemHtml(item, { detailsOpen = false, plateView = null } = {}) {
   return `
     <li class="upload-item" data-upload="${esc(item.key)}">
       <div class="upload-head">
-        <div class="upload-name" title="${esc(item.name)}">
+        <div class="upload-name" title="${esc(displayName || item.name)}">
           <span class="upload-fmt fmt-${esc(format)}">${esc(fmtFormatLabel(format))}</span>
-          <b>${esc(item.name)}</b>
+          <b>${esc(displayName || item.name)}</b>
           <span class="upload-size">${esc(size)}</span>
           ${dedup}
         </div>

@@ -136,6 +136,16 @@ test("the Bambu A1 0.4 machine profile is served active, with its resolved BBL c
   assert.equal(resolved.printer_model, "Bambu Lab A1");
 });
 
+test("GET /profile-sets/preview returns a reason for an empty class and never writes", async () => {
+  const path = "/api/print/slicing/profile-sets";
+  const before = (await app.inject({ method: "GET", url: path })).json();
+  const preview = await app.inject({ method: "GET", url: path + "/preview?printerClass=unknown" });
+  assert.equal(preview.statusCode, 200);
+  assert.equal(preview.json().canCreate, false);
+  assert.equal(preview.json().blockers[0].code, "printer_class_unknown");
+  assert.deepEqual((await app.inject({ method: "GET", url: path })).json(), before);
+});
+
 test("creating a set with a quarantined member is blocked, and approval is refused (409)", async () => {
   // The shipped catalog quarantines nothing any more, so the offending member is
   // recorded here exactly as the importer records one it cannot resolve: status

@@ -3,11 +3,13 @@ import { test } from "node:test";
 
 import {
   buildCreateSetPayload,
+  changeSelection,
   createSetBlockReason,
   distinctClasses,
   nextPollMs,
   targetOptions
 } from "../features/slicing/formModel.js";
+import { newSliceHtml, runtimeHtml } from "../features/slicing/view.js";
 
 /*
  * The "Новый набор" target logic (P0-#3 + friends): the form must offer BOTH server
@@ -91,4 +93,55 @@ test("nextPollMs is fast while busy or on errors, and idle otherwise (but never 
   assert.equal(nextPollMs({ busyVariants: true, hasErrors: false }, cadence), 4000);
   assert.equal(nextPollMs({ busyVariants: false, hasErrors: true }, cadence), 4000);
   assert.equal(nextPollMs({ busyVariants: false, hasErrors: false }, cadence), 20000);
+});
+
+const model = {
+  artifact: { id: "second", name: "part.stl" },
+  analysis: { state: "ready", verdict: "needs_preparation" },
+  status: { next: { kind: "slice" } }
+};
+const printer = { ...COVERAGE[0], jobsSupported: true, online: false, hasAnyProfile: true };
+const state = {
+  selection: { artifactId: "second", printerId: printer.printerId, setId: "set", variantId: "v" },
+  items: [model], variants: [], errors: [],
+  sets: [{ id: "set", name: "K2", approved: true, printerId: printer.printerId }],
+  runtime: { coverage: [printer], runtime: { available: true } }
+};
+
+test("only a changed selection discards the current result, keeping a compatible set", () => {
+  assert.deepEqual(changeSelection(state, { artifactId: "second" }), state.selection);
+  const another = { ...model, artifact: { ...model.artifact, id: "first" } };
+  const changed = changeSelection({ ...state, items: [model, another] }, { artifactId: "first" });
+  assert.equal(changed.setId, "set");
+  assert.equal(changed.variantId, null);
+  assert.equal(changeSelection(state, { printerId: "other" }).setId, null);
+});
+
+test("file prerequisites point to the selected upload and replace the slicing or queue action", () => {
+  for (const kind of ["confirm_scale", "select_plate", "confirm_review"]) {
+    const next = { kind, label: "Нужное действие", explanation: "Причина сервера" };
+    const item = { ...model, status: { next, executable: kind === "confirm_review" } };
+    const html = newSliceHtml({ ...state, items: [item] });
+    assert.match(html, /Причина сервера/);
+    assert.match(html, /data-goto="uploads" data-artifact-id="second">Нужное действие/);
+    assert.doesNotMatch(html, /type="submit"|data-slice-action="enqueue"/);
+  }
+});
+
+test("an unavailable slicer blocks models only, monitoring needs no profile", () => {
+  const runtime = {
+    runtime: { available: false, error: "Нет среды" },
+    coverage: [printer, { printerId: "x", printerName: "Kobra X", jobsSupported: false }]
+  };
+  const html = newSliceHtml({ ...state, runtime });
+  assert.match(html, /Нет среды/);
+  assert.match(html, /type="submit"[^>]*disabled/);
+  assert.doesNotMatch(html, /Kobra X/);
+  const ready = { ...model, status: { executable: true, next: { kind: "enqueue", taskId: "task" } } };
+  const direct = newSliceHtml({ ...state, items: [ready], runtime });
+  assert.match(direct, /data-slice-action="enqueue">Добавить в очередь/);
+  assert.doesNotMatch(direct, /Нарезать|Нет среды|profileSetId/);
+  const diagnostics = runtimeHtml({ runtime });
+  assert.match(diagnostics, /Только наблюдение, профиль не требуется · Kobra X/);
+  assert.doesNotMatch(diagnostics, /Нет профиля принтера/);
 });

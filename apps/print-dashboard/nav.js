@@ -192,9 +192,14 @@ export function showWork(id, { focus = false, remember = true } = {}) {
  * внутри текста ведут в том числе в разделы Работ, поэтому переход обязан
  * сам переключить режим, а не молча проскроллить пустоту.
  */
-export function gotoSection(id) {
+export function gotoSection(id, { artifactId, printerId } = {}) {
   const workEntry = WORK_NAV.find(([w]) => w === id);
   if (workEntry) {
+    // The first work-section-open may precede the lazy import of the controller.
+    // Leave the requested IDs on the destination until it consumes them.
+    const panel = document.getElementById(id);
+    if (artifactId) panel.dataset.requestedArtifact = artifactId;
+    if (printerId) panel.dataset.requestedPrinter = printerId;
     showMode("works");
     showWork(id);
     document.getElementById("mode-works")?.scrollIntoView({ behavior: "smooth", block: "start" });

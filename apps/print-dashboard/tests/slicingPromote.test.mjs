@@ -50,7 +50,7 @@ function baseState(over = {}) {
     profiles: [],
     sets: [{ id: "pset_1", name: "K2 · PLA", approved: true }],
     variants: [READY_VARIANT],
-    models: [{ artifact: { id: "art_src", name: "cube.stl" } }],
+    items: [{ artifact: { id: "art_src", name: "cube.stl" } }],
     outputs: [OUTPUT_OK],
     tasks: [],
     assignments: [],
@@ -68,7 +68,7 @@ test("a ready, analysed variant offers «Добавить в очередь» wi
   // The operator sees WHAT would be queued, not just a button.
   assert.match(html, /Материал: PLA/);
   assert.match(html, /Сопло: 0\.4 мм/);
-  assert.match(html, /Размер файла: 2 КБ/);
+  assert.match(html, /Размер файла: 2\.0 КБ/);
   assert.match(html, /анализ G-code: пройден/);
   assert.match(html, /Время печати \(по OrcaSlicer\)/);
   assert.match(html, /Creality K2/);
@@ -287,7 +287,7 @@ test("execution: an invalidated assignment offers no action and demands a replan
 
 /*
  * Ритм формы «Новый набор». Пояснение о том, какие профили попадают в набор,
- * стояло вплотную к «Создать и проверить» — описание и действие читались одним
+ * стояло вплотную к «Создать набор» — описание и действие читались одним
  * куском. Теперь итоговое действие живёт в собственном ряду (.sch-edit-actions),
  * который отделён от объяснений волосяной линией.
  */
@@ -300,9 +300,9 @@ test("итоговое действие формы «Новый набор» о�
     ],
     runtime: { coverage: [{ printerId: "k2", jobsSupported: true, printerName: "K2", printerClass: "k2", hasActiveProfile: true }] }
   });
-  const note = html.indexOf("В набор попадают только active-профили");
+  const note = html.indexOf("Выберите активные профили");
   const actions = html.indexOf('class="sch-edit-actions"');
-  const submit = html.indexOf("Создать и проверить");
+  const submit = html.indexOf("Создать набор");
   assert.ok(note > -1 && actions > note, "пояснение идёт до ряда действий");
   assert.ok(submit > actions, "кнопка лежит внутри ряда действий, а не сразу за текстом");
 });

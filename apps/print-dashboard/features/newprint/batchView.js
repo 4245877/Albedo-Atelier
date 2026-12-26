@@ -6,7 +6,7 @@
 import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
 import { icon } from "../../shared/icons.js";
-import { fmtDuration } from "../../shared/format.js";
+import { artifactNames, fmtDuration } from "../../shared/format.js";
 import { UNIT_CHOICES } from "../uploads/units.js";
 import { MAX_BATCH, batchCandidates } from "./batch.js";
 import { fileHold, isSlicing } from "./model.js";
@@ -23,6 +23,7 @@ const VARIANT_LABEL = {
 /** Весь пакетный путь. `vm`: { flow (resolveBatchFlow), data, ui }. */
 export function batchHtml(vm) {
   const { flow } = vm;
+  vm = { ...vm, names: artifactNames(vm.data.items) };
   const panels = flow.steps.map((step) => panelHtml(step, vm)).join("");
   return `
     <div class="np np-batch">
@@ -64,7 +65,7 @@ function panelHtml(step, vm) {
 function filesStepHtml(vm, current) {
   const { flow } = vm;
   if (!current) {
-    const names = flow.ready.map((it) => esc(it.artifact.name)).join(", ");
+    const names = flow.ready.map((it) => esc(vm.names.get(it.artifact.id))).join(", ");
     return `<div class="np-summary">${chip(`моделей: ${flow.ready.length}`, "ok")}<span class="slice-hint">${names}</span></div>`;
   }
   const selected = new Set(flow.items.map((it) => it.artifact.id));
@@ -79,7 +80,7 @@ function filesStepHtml(vm, current) {
       return `<li class="slice-item np-check${on ? " is-on" : ""}">
           <label class="slice-item-head">
             <input type="checkbox" data-np-batch-toggle="${esc(id)}"${on ? " checked" : ""} />
-            <span class="slice-name">${esc(it.artifact.name)}</span>
+            <span class="slice-name">${esc(vm.names.get(it.artifact.id))}</span>
             ${hold ? chip(esc(holdLabel(hold.kind)), hold.kind === "blocked" ? "error" : "warn", hold.kind === "wait") : chip("модель", "info")}
           </label>
           ${on && hold && hold.kind !== "confirm_scale" ? `<p class="slice-hint">${esc(hold.text)}</p>` : ""}
@@ -142,11 +143,11 @@ function sliceStepHtml(vm, current) {
   if (!current) {
     return `<div class="np-summary">${chip(`нарезано: ${done} из ${flow.rows.length}`, done === flow.rows.length ? "ok" : "warn")}</div>`;
   }
-  return `<ul class="slice-list">${flow.rows.map(sliceRowHtml).join("")}</ul>
+  return `<ul class="slice-list">${flow.rows.map((row) => sliceRowHtml(row, vm)).join("")}</ul>
     ${flow.slicing ? `<p class="slice-hint">Нарезка идёт на сервере — страницу можно не держать открытой.</p>` : ""}`;
 }
 
-function sliceRowHtml(row) {
+function sliceRowHtml(row, vm) {
   const v = row.variant;
   const state = row.refused
     ? chip("не нарезана", "error")
@@ -154,7 +155,7 @@ function sliceRowHtml(row) {
       ? chip(esc(VARIANT_LABEL[v.state] || v.state), v.state === "ready" ? "ok" : isSlicing(v) ? "info" : "error", isSlicing(v))
       : chip("не отправлена", "mute");
   const why = row.refused || (v && v.error) || null;
-  return `<li class="slice-item"><div class="slice-item-head"><span class="slice-name">${esc(row.item.artifact.name)}</span>${state}</div>
+  return `<li class="slice-item"><div class="slice-item-head"><span class="slice-name">${esc(vm.names.get(row.item.artifact.id))}</span>${state}</div>
     ${why ? `<p class="slice-hint">${esc(why)}</p>` : ""}</li>`;
 }
 
@@ -182,7 +183,7 @@ function resultStepHtml(vm, current) {
               ? chip("G-code проверен", "ok")
               : chip(`G-code: ${esc(analysis.verdict || analysis.state)}`, "error");
       return `<li class="slice-item"><div class="slice-item-head">
-          <span class="slice-name">${esc(row.item.artifact.name)}</span>${status}
+          <span class="slice-name">${esc(vm.names.get(row.item.artifact.id))}</span>${status}
           ${facts.length ? `<span class="slice-tag">${esc(facts.join(" · "))}</span>` : ""}
         </div></li>`;
     })
@@ -203,7 +204,7 @@ function launchStepHtml(vm) {
   const rows = flow.queued
     .map(
       (row) => `<li class="slice-item"><div class="slice-item-head">
-        <span class="slice-name">${esc(row.item.artifact.name)}</span>${chip("в очереди", "ok")}
+        <span class="slice-name">${esc(vm.names.get(row.item.artifact.id))}</span>${chip("в очереди", "ok")}
         <span class="row-actions"><button type="button" class="btn btn-sm" data-np-action="launch-task" data-id="${esc(row.taskId)}"${busy}>${icon(
           "play"
         )}<span>Запустить</span></button></span>

@@ -5,9 +5,9 @@
 import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
 import { icon } from "../../shared/icons.js";
-import { fmtDuration } from "../../shared/format.js";
+import { artifactNames, fmtDuration } from "../../shared/format.js";
 import { UNIT_CHOICES } from "../uploads/units.js";
-import { STEPS, isSlicing, lastRecipeFor, printerChoices, printerStateNote, variantPromotable } from "./model.js";
+import { STEPS, fileKind, isSlicing, lastRecipeFor, printerChoices, printerStateNote, variantPromotable } from "./model.js";
 
 const RECENT_FILES = 12;
 
@@ -21,6 +21,7 @@ const KIND_LABEL = { model: "модель — нужна нарезка", print:
  */
 export function newPrintHtml(vm) {
   const { flow } = vm;
+  vm = { ...vm, names: artifactNames(vm.data.items || []) };
   return `
     <div class="np">
       ${stepsHtml(flow)}
@@ -75,17 +76,18 @@ function stepPanelHtml(id, vm) {
 
 function fileStepHtml(vm, current) {
   const { flow } = vm;
+  const names = vm.names;
   if (!current && flow.item) {
-    return `<div class="np-summary">${fileLine(flow.item, flow.kind)}</div>`;
+    return `<div class="np-summary">${fileLine(flow.item, flow.kind, names)}</div>`;
   }
-  if (flow.item) return `${fileLine(flow.item, flow.kind)}${holdHtml(flow)}`;
+  if (flow.item) return `${fileLine(flow.item, flow.kind, names)}${holdHtml(flow)}`;
 
   const items = (vm.data.items || []).filter((it) => it.artifact).slice(0, RECENT_FILES);
   const rows = items
     .map((it) => {
-      const kind = fileKindOf(it);
+      const kind = fileKind(it);
       return `<li class="slice-item"><div class="slice-item-head">
-          <span class="slice-name">${esc(it.artifact.name)}</span>
+          <span class="slice-name">${esc(names.get(it.artifact.id))}</span>
           ${kind ? chip(esc(KIND_LABEL[kind]), kind === "print" ? "ok" : "info") : analysisChip(it)}
           <span class="row-actions"><button type="button" class="btn btn-sm" data-np-action="pick-file" data-id="${esc(it.artifact.id)}">Выбрать</button></span>
         </div></li>`;
@@ -93,6 +95,7 @@ function fileStepHtml(vm, current) {
     .join("");
   const uploading = vm.ui && vm.ui.uploading;
   return `
+    ${vm.ui?.missing ? '<div class="slice-warn" role="alert">Выбранного файла больше нет в библиотеке. Выберите другой или загрузите его заново.</div>' : ""}
     <label class="np-upload">
       <span class="btn btn-primary btn-sm">${icon("upload")}<span>${uploading ? "Загружаю…" : "Загрузить файл"}</span></span>
       <input type="file" data-np-upload accept=".stl,.3mf,.gcode,.gco,.g" ${uploading ? "disabled" : ""} hidden />
@@ -103,15 +106,6 @@ function fileStepHtml(vm, current) {
       <button type="button" class="np-link" data-np-action="mode-batch">Подготовить пакетом</button></p>`;
 }
 
-/* Тот же вывод, что и fileKind в модели, — для строки списка. */
-function fileKindOf(item) {
-  const a = item.analysis;
-  if (!a || a.state !== "ready") return null;
-  if (a.verdict === "needs_preparation") return "model";
-  if (item.status && item.status.executable) return "print";
-  return null;
-}
-
 function analysisChip(item) {
   const a = item.analysis;
   if (!a || a.state === "pending" || a.state === "running") return chip("анализ…", "info", true);
@@ -120,8 +114,8 @@ function analysisChip(item) {
   return chip(esc(a.verdict || "—"), "warn");
 }
 
-function fileLine(item, kind) {
-  return `<div class="slice-item-head"><span class="slice-name">${esc(item.artifact.name)}</span>${
+function fileLine(item, kind, names) {
+  return `<div class="slice-item-head"><span class="slice-name">${esc(names.get(item.artifact.id) || item.artifact.name)}</span>${
     kind ? chip(esc(KIND_LABEL[kind]), kind === "print" ? "ok" : "info") : analysisChip(item)
   }</div>`;
 }
@@ -147,7 +141,7 @@ function holdHtml(flow) {
   }
   if (hold.kind === "select_plate" || hold.kind === "confirm_review") {
     const what = hold.kind === "select_plate" ? "выбрать пластину" : "прочитать замечания и подтвердить";
-    return `${text}<div class="np-row"><button type="button" class="btn btn-primary btn-sm" data-goto="uploads">${icon("arrowRight")}<span>Открыть «Загрузку» — ${what}</span></button>${change}</div>`;
+    return `${text}<div class="np-row"><button type="button" class="btn btn-primary btn-sm" data-goto="uploads" data-artifact-id="${esc(flow.item.artifact.id)}">${icon("arrowRight")}<span>Открыть «Загрузку» — ${what}</span></button>${change}</div>`;
   }
   return `<div class="slice-block">${icon("blocked")}${esc(hold.text)}</div><div class="np-row">${change}</div>`;
 }
@@ -159,7 +153,8 @@ export function printerStepHtml(vm, current) {
   if (!current && flow.printer) {
     return `<div class="np-summary"><span class="slice-name">${esc(flow.printer.printerName || flow.printer.printerId)}</span></div>`;
   }
-  const choices = printerChoices(vm.data.coverage, vm.data.sets, flow.kind);
+  const needsRecipe = flow.kind === "model" && !flow.skipSlicing;
+  const choices = printerChoices(vm.data.coverage, vm.data.sets, needsRecipe ? "model" : "print");
   if (choices.length === 0) {
     return `<div class="slice-empty">Нет принтеров с поддержкой печати. Откройте раздел <button type="button" class="np-link" data-goto="hardware">«Оборудование»</button>.</div>`;
   }
@@ -168,7 +163,7 @@ export function printerStepHtml(vm, current) {
     .map((p) => {
       const selected = flow.printer && flow.printer.printerId === p.printerId;
       const note =
-        flow.kind === "model"
+        needsRecipe
           ? p.recipes > 0
             ? chip(`рецептов: ${p.recipes}`, "ok")
             : chip("нет утверждённого рецепта", "warn")
@@ -177,7 +172,7 @@ export function printerStepHtml(vm, current) {
       const stateChip = state ? chip(esc(state.text), state.tone) : "";
       const button = p.usable
         ? `<button type="button" class="btn btn-sm${selected ? " btn-primary" : ""}" data-np-action="pick-printer" data-id="${esc(p.printerId)}">${selected ? "Выбран" : "Выбрать"}</button>`
-        : `<button type="button" class="btn btn-sm" data-goto="slicing">Создать рецепт</button>`;
+        : `<button type="button" class="btn btn-sm" data-goto="slicing" data-printer-id="${esc(p.printerId)}" data-artifact-id="${esc(flow.item?.artifact.id || "")}">Создать рецепт</button>`;
       return `<li class="slice-item"><div class="slice-item-head">
           <span class="slice-name">${esc(p.name)}</span>
           ${p.model ? `<span class="slice-tag">${esc(p.model)}</span>` : ""}
@@ -188,10 +183,10 @@ export function printerStepHtml(vm, current) {
     })
     .join("");
   const hint =
-    flow.kind === "model"
+    needsRecipe
       ? "Рецепт — утверждённый набор профилей принтера, печати и филамента. Без него нарезать нечем."
       : "Окно запуска проверит этот принтер — стол, материал, файл — перед отправкой.";
-  return `${sameAsLastHtml(vm)}<p class="slice-hint">${esc(hint)}</p><ul class="slice-list">${rows}</ul>`;
+  return `${needsRecipe ? sameAsLastHtml(vm) : ""}<p class="slice-hint">${esc(hint)}</p><ul class="slice-list">${rows}</ul>`;
 }
 
 /* «Как в прошлый раз» — принтер и рецепт последней нарезки этой же модели, если
@@ -245,6 +240,25 @@ const VARIANT_LABEL = {
   blocked: "нарезка отклонена"
 };
 
+export function projectSettingsNote(model) {
+  const project = model?.analysis?.data?.projectSettings;
+  if (!project) return "";
+  const parts = [];
+  if (project.printer) parts.push(["Принтер проекта", project.printer]);
+  if (project.material) parts.push(["Материал", project.material]);
+  if (project.nozzleMm != null) parts.push(["Сопло", `${project.nozzleMm} мм`]);
+  if (project.layerHeightMm != null) parts.push(["Высота слоя", `${project.layerHeightMm} мм`]);
+  if (!parts.length) return "";
+
+  return `
+    <details class="slice-details">
+      <summary>Настройки проекта 3MF не применяются. Нарезка по выбранному набору.</summary>
+        <dl class="slice-project-list">
+          ${parts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}
+        </dl>
+    </details>`;
+}
+
 function sliceStepHtml(vm, current) {
   const { flow } = vm;
   const v = flow.variant;
@@ -252,7 +266,7 @@ function sliceStepHtml(vm, current) {
     return `<div class="np-summary">${chip(esc(VARIANT_LABEL[v.state] || v.state), v.state === "ready" ? "ok" : "warn")}</div>`;
   }
   if (!v) {
-    return `<p class="slice-hint">OrcaSlicer нарежет «${esc(flow.item ? flow.item.artifact.name : "")}» рецептом «${esc(
+    return `${projectSettingsNote(flow.item)}<p class="slice-hint">OrcaSlicer нарежет «${esc(vm.names.get(flow.item?.artifact.id) || "")}» рецептом «${esc(
       flow.set ? flow.set.name : ""
     )}» под «${esc(flow.printer ? flow.printer.printerName || flow.printer.printerId : "")}».</p>
       <div class="np-row"><button type="button" class="btn btn-primary btn-sm" data-np-action="slice"${
@@ -294,7 +308,7 @@ function resultStepHtml(vm, current) {
     return `<div class="np-summary">${factsHtml || chip("в очереди", "ok")}</div>`;
   }
   const ok = variantPromotable(v, analysis);
-  const warnings = ((analysis && analysis.warnings) || [])
+  const warnings = [...(v.warnings || []), ...(v.blockers || []), ...(analysis?.warnings || []), ...(analysis?.blockers || [])]
     .map((w) => `<li class="slice-warn">${icon("warn")}${esc(w.message)}</li>`)
     .join("");
   const status = !analysis
@@ -304,7 +318,7 @@ function resultStepHtml(vm, current) {
       : chip(`G-code: ${esc(analysis.verdict || analysis.state)}`, analysis.state === "ready" ? "error" : "info", analysis.state !== "ready");
   return `${factsHtml}<div class="slice-meta">${status}</div>
     ${warnings ? `<ul class="slice-findings">${warnings}</ul>` : ""}
-    <div class="np-row"><button type="button" class="btn btn-primary btn-sm" data-np-action="promote"${ok && !(vm.ui && vm.ui.busy) ? "" : " disabled"}>${icon("plus")}<span>Это и печатаем</span></button></div>`;
+    <div class="np-row"><button type="button" class="btn btn-primary btn-sm" data-np-action="promote"${ok && !(vm.ui && vm.ui.busy) ? "" : " disabled"}>${icon("plus")}<span>Добавить в очередь</span></button></div>`;
 }
 
 // ── 6 · Запуск ──────────────────────────────────────────────────────────────
@@ -312,10 +326,12 @@ function resultStepHtml(vm, current) {
 function launchStepHtml(vm) {
   const { flow } = vm;
   const busy = vm.ui && vm.ui.busy ? " disabled" : "";
-  const label = flow.kind === "print" && !flow.taskId ? "Поставить в очередь и запустить" : "Открыть запуск";
-  return `<p class="slice-hint">Ручная печать не требует утверждать план: окно запуска проверит принтер, стол и материал, загрузит файл и отправит задание.</p>
+  const enqueue = !flow.taskId;
+  const hint = enqueue ? "Файл уже нарезан. Добавление в очередь не запускает печать." :
+    "Задание в очереди. Ручная печать не требует утверждать план. Проверьте принтер, стол и материал. Старт — отдельной кнопкой в окне проверки.";
+  return `<p class="slice-hint">${hint}</p>
     <div class="np-row">
-      <button type="button" class="btn btn-primary btn-sm" data-np-action="launch"${busy}>${icon("play")}<span>${label}</span></button>
+      <button type="button" class="btn btn-primary btn-sm" data-np-action="${enqueue ? "enqueue" : "launch"}"${busy}>${icon(enqueue ? "plus" : "play")}<span>${enqueue ? "Добавить в очередь" : "Открыть проверку запуска"}</span></button>
       <button type="button" class="btn btn-sm" data-np-action="restart">Начать новую печать</button>
     </div>`;
 }

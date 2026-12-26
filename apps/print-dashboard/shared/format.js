@@ -3,6 +3,29 @@
    Никакого DOM — модуль исполняется и в Node (юнит-тесты), и в браузере.
    Раньше эти функции были продублированы в uploads/slicing/scheduler/util. */
 
+/** Одна и та же короткая пометка для одноимённых файлов в библиотеке и при подготовке. */
+export function artifactNames(items) {
+  const counts = new Map();
+  const suffixes = new Set();
+  const collisions = new Set();
+  const names = new Map();
+  for (const { artifact } of items) {
+    if (!artifact) continue;
+    const { name, id } = artifact;
+    counts.set(name, (counts.get(name) || 0) + 1);
+    const suffix = id.slice(-8);
+    if (suffixes.has(suffix)) collisions.add(suffix);
+    suffixes.add(suffix);
+  }
+  for (const { artifact } of items) {
+    if (!artifact) continue;
+    const { id, name } = artifact;
+    const label = collisions.has(id.slice(-8)) ? id : id.slice(-8);
+    names.set(id, counts.get(name) > 1 ? `${name} · ${label}` : name);
+  }
+  return names;
+}
+
 /** Байты → человекочитаемо («1.2 МБ»); null/undefined → `empty` (по умолчанию «—»). */
 export function fmtBytes(n, empty = "—") {
   if (n == null || !Number.isFinite(n)) return empty;

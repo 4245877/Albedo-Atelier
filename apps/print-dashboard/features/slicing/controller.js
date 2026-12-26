@@ -12,7 +12,11 @@
 import { apiGet, apiPost } from "../../api.js";
 import { openLaunchModal } from "../../render/modals.js";
 import { $, toast, esc } from "../../util.js";
-import { buildCreateSetPayload, nextPollMs } from "./formModel.js";
+import { gotoSection } from "../../nav.js";
+import { confirmAction } from "../../shared/dialog.js";
+import { enqueueReadyFile, requestSlice, startNewPrintFrom } from "../newprint/controller.js";
+import { sliceSource } from "../newprint/model.js";
+import { buildCreateSetPayload, changeSelection, nextPollMs, slicingFlow } from "./formModel.js";
 import { icon } from "../../shared/icons.js";
 import { isSectionVisible, subscribePrintChanges } from "../../shared/changes.js";
 import {
@@ -36,16 +40,17 @@ const state = {
   profiles: [],
   sets: [],
   variants: [],
-  models: [],
+  items: [],
   /* Sliced OUTPUT artifacts (with their analysis) — what «добавить в очередь» shows. */
   outputs: [],
   /* Tasks, so a promoted variant renders its queue state instead of the button. */
   tasks: [],
   /* Open assignments + their device-file state — the «Исполнение» panel. */
   assignments: [],
-  /* Какая модель выбрана в форме запуска: от неё зависит предупреждение о
-     собственных настройках проекта 3MF. Пусто = первая в списке. */
-  sliceFormArtifactId: null,
+  selection: readSelection(),
+  editor: {},
+  preview: null,
+  sliceError: null,
   loaded: false,
   errors: []
 };
@@ -69,7 +74,7 @@ export function setupSlicing() {
       if (!busy && isSectionVisible("slicing")) void loadAll();
     });
     document.addEventListener("work-section-open", (e) => {
-      if (e.detail?.id === "slicing") void loadAll();
+      if (e.detail?.id === "slicing") openSlicing();
     });
     window.addEventListener("pagehide", () => {
       clearTimeout(pollTimer);
@@ -79,7 +84,7 @@ export function setupSlicing() {
     window.addEventListener("pageshow", (e) => { if (e.persisted) void loadAll(); });
     wired = true;
   }
-  void loadAll();
+  openSlicing();
 }
 
 async function loadAll({ full = false } = {}) {
@@ -119,7 +124,7 @@ async function loadAll({ full = false } = {}) {
   else errors.push("варианты слайсинга");
   if (artifacts.status === "fulfilled") {
     const all = artifacts.value.artifacts || [];
-    state.models = all.filter((a) => a.analysis && a.analysis.verdict === "needs_preparation");
+    state.items = all.filter((a) => a.artifact);
     // Sliced outputs carry the G-code analysis the promote decision is shown from.
     state.outputs = all.filter((a) => a.artifact && a.artifact.kind === "gcode");
   } else errors.push("модели");
@@ -135,12 +140,9 @@ async function loadAll({ full = false } = {}) {
   if (!state.loaded && results.every((r) => r.status === "rejected")) {
     renderConnectionError();
   } else {
-    const wantFull = full || !state.loaded;
     state.loaded = true;
-    // Первый показ и действия оператора перерисовывают всё; фоновый опрос —
-    // только изменившиеся регионы, не трогая формы, в которых идёт ввод.
-    if (wantFull) render();
-    else updateRegions(false);
+    render();
+    if (full && $("#slice-editor").open) void previewSet();
   }
   ensurePolling();
 }
@@ -153,7 +155,10 @@ function renderConnectionError() {
 }
 
 function ensurePolling() {
-  const busyVariants =
+  const flow = slicingFlow(state);
+  const busyVariants = flow.hold?.kind === "wait" ||
+    (flow.variant?.state === "ready" && flow.variant.outputArtifactId &&
+      !state.outputs.some((o) => o.artifact.id === flow.variant.outputArtifactId && ["ready", "failed"].includes(o.analysis?.state))) ||
     state.variants.some((v) => v.state === "pending" || v.state === "running") ||
     state.assignments.some((a) => a.deviceArtifact && a.deviceArtifact.state === "UPLOADING");
   // Быстрый опрос при активной работе или ошибках; иначе — редкий фоновый, но
@@ -173,59 +178,128 @@ function ensurePolling() {
 
 /* ── Отрисовка ──────────────────────────────────────────────── */
 
-// Каждый регион — отдельный контейнер, обновляемый независимо. Обёртки с
-// display:contents не влияют на раскладку (визуально — как раньше), но дают
-// точечно перерисовывать только изменившиеся части и не затирать формы во
-// время ввода. Порядок здесь = порядок панелей на экране. Разметка — view.js;
-// каждая функция получает текущее состояние параметром.
-const REGIONS = {
-  errors: () => errorsHtml(state),
-  runtime: () => runtimeHtml(state),
-  profiles: () => profilesHtml(state),
-  sets: () => setsHtml(state),
-  createSet: () => createSetHtml(state),
-  variants: () => variantsHtml(state),
-  execution: () => executionHtml(state),
-  newSlice: () => newSliceHtml(state)
-};
-// Формы: их нельзя перерисовывать, пока оператор их редактирует (иначе теряются
-// введённое имя, выбранные значения и фокус).
-const FORM_REGIONS = new Set(["createSet", "newSlice"]);
+// Selection belongs to the current browser tab. A vanished ID remains visible
+// as a missing selection until the operator explicitly chooses another file.
+function readSelection() {
+  try { return JSON.parse(sessionStorage.getItem("albedo-slicing")) || {}; }
+  catch { return {}; }
+}
 
+function select(selection) {
+  state.selection = selection;
+  state.sliceError = null;
+  try { sessionStorage.setItem("albedo-slicing", JSON.stringify(selection)); }
+  catch { /* memory only */ }
+}
+
+function openSlicing() {
+  const panel = $("#slicing");
+  const { requestedArtifact, requestedPrinter } = panel.dataset || {};
+  if (requestedArtifact || requestedPrinter) {
+    delete panel.dataset.requestedArtifact;
+    delete panel.dataset.requestedPrinter;
+    const patch = {};
+    if (requestedArtifact) patch.artifactId = requestedArtifact;
+    if (requestedPrinter) patch.printerId = requestedPrinter;
+    select(changeSelection(state, patch));
+    if (requestedPrinter) {
+      state.editor = { printer: requestedPrinter };
+      state.preview = null;
+      state.openEditor = true;
+    }
+    if (state.loaded) render();
+  }
+  void loadAll();
+}
+
+const REGIONS = {
+  newSlice: newSliceHtml,
+  errors: errorsHtml,
+  sets: setsHtml,
+  createSet: createSetHtml,
+  profiles: profilesHtml,
+  variants: (s) => variantsHtml(s) || '<div class="slice-empty">Нарезок ещё нет.</div>',
+  execution: executionHtml,
+  runtime: runtimeHtml
+};
+
+// Keep disclosure elements outside the updated fragments so that a poll
+// never closes the catalog, diagnostics or history while it is being read.
 function render() {
   const body = $("#slicing-body");
   if (!body) return;
   if (!body.querySelector("[data-region]")) {
-    body.innerHTML = Object.keys(REGIONS)
-      .map((k) => `<div data-region="${k}" style="display:contents"></div>`)
-      .join("");
+    body.innerHTML = `
+      <div data-region="newSlice"></div>
+      <div data-region="errors"></div>
+      <div class="np-row slice-shortcuts">
+        <button type="button" class="np-link" data-slice-action="batch">Пакетная подготовка</button>
+        <button type="button" class="np-link" data-goto="uploads">Библиотека файлов</button>
+      </div>
+      <details class="slice-fold" id="slice-sets"><summary>Наборы и утверждение</summary><div data-region="sets"></div></details>
+      <details class="slice-fold" id="slice-editor"><summary>Новый набор</summary><div data-region="createSet"></div></details>
+      <details class="slice-fold"><summary>Каталог профилей и импорт</summary><div data-region="profiles"></div></details>
+      <details class="slice-fold"><summary>История нарезок и ошибок</summary><div data-region="variants"></div></details>
+      <details class="slice-fold"><summary>Назначения и перенос файлов</summary><div data-region="execution"></div></details>
+      <details class="slice-fold"><summary id="slice-runtime-label"></summary><div data-region="runtime"></div></details>`;
+    $("#slice-editor").addEventListener("toggle", (e) => {
+      if (!e.target.open) return;
+      if (!state.editor.printer && !state.editor.printerClass && slicingFlow(state).printer) {
+        state.editor.printer = state.selection.printerId;
+      }
+      void previewSet();
+    });
+    for (const fold of body.querySelectorAll(".slice-fold:not(#slice-editor)")) {
+      fold.addEventListener("toggle", () => { if (fold.open) render(); });
+    }
   }
-  updateRegions(true);
-}
-
-function updateRegions(full) {
-  const body = $("#slicing-body");
-  if (!body) return;
+  const rt = state.runtime?.runtime;
+  $("#slice-runtime-label").textContent = `OrcaSlicer ${rt?.detectedVersion || ""} · ${rt?.available ? "доступен" : "диагностика"}`;
   for (const [key, fn] of Object.entries(REGIONS)) {
     const el = body.querySelector(`[data-region="${key}"]`);
-    if (!el) continue;
-    // Фоновый опрос не трогает форму, в которой сейчас работает оператор.
-    if (!full && FORM_REGIONS.has(key) && regionBusy(el)) continue;
-    const html = fn();
-    // Пишем innerHTML, только если разметка реально изменилась — так сохраняются
-    // фокус, раскрытые <details> и прочее состояние DOM неизменившихся панелей.
+    if (key === "execution") el.parentElement.hidden = !state.assignments.length;
+    // The catalog and full history can be large. Build them only on demand.
+    if (el.parentElement.tagName === "DETAILS" && !el.parentElement.open) continue;
+    const html = fn(state);
     if (el._html !== html) {
       el.innerHTML = html;
       el._html = html;
     }
   }
+  if (state.openEditor) {
+    state.openEditor = false;
+    openEditor();
+  }
 }
 
-// Регион «занят», если внутри него фокус или есть непустой текстовый ввод —
-// такую панель фоновый опрос перерисовывать не должен.
-function regionBusy(el) {
-  if (el.contains(document.activeElement)) return true;
-  return [...el.querySelectorAll('input[type="text"]')].some((i) => i.value.trim() !== "");
+function openEditor() {
+  const editor = $("#slice-editor");
+  if (editor.open) void previewSet();
+  editor.open = true;
+  editor.scrollIntoView({ block: "nearest" });
+}
+
+let previewSeq = 0;
+async function previewSet() {
+  const seq = ++previewSeq;
+  const { printer, printerClass, machine, process, filament } = state.editor;
+  state.preview = null;
+  state.previewError = null;
+  render();
+  if (!printer && !printerClass) return;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries({ printer, printerClass, machine, process, filament })) {
+    if (value) params.set(key, value);
+  }
+  try {
+    const result = await apiGet(`/api/print/slicing/profile-sets/preview?${params}`);
+    if (seq !== previewSeq) return;
+    state.preview = result;
+  } catch (err) {
+    if (seq !== previewSeq) return;
+    state.previewError = err.message;
+  }
+  render();
 }
 
 /* ── Действия (делегированные) ──────────────────────────────── */
@@ -236,8 +310,7 @@ function wireDelegates() {
     if (!btn || btn.disabled) return;
     e.preventDefault();
     const action = btn.dataset.sliceAction;
-    // Обновление — обычное чтение, вне in-flight lock. Явное действие оператора →
-    // полная перерисовка.
+    // Обновление перечитывает и данные формы, и совместимость открытого набора.
     if (action === "reload") {
       void loadAll({ full: true });
       return;
@@ -247,25 +320,53 @@ function wireDelegates() {
       toast("Дождитесь завершения текущей операции, Владыка.");
       return;
     }
-    // Запуск печати — и разрешение неподтверждённой попытки — живут в одном
-    // окне запуска на весь дашборд. Этот раздел только открывает его: он не
-    // знает ни про принтеры, ни про стол, ни про подтверждения, и не должен
-    // изображать, что знает. Оба действия открывают одно и то же окно —
-    // что именно в нём показать (разрешение или запуск), решает backend.
+    if (action === "batch") {
+      startNewPrintFrom({ mode: "batch", artifactIds: slicingFlow(state).kind === "model" ? [state.selection.artifactId] : [] });
+      gotoSection("newprint");
+      return;
+    }
+    if (action === "new-set") {
+      state.editor = { printer: state.selection.printerId };
+      openEditor();
+      return;
+    }
+    if (action === "enqueue") {
+      const selection = state.selection;
+      void run(btn, async () => {
+        const taskId = await enqueueReadyFile(slicingFlow(state));
+        if (selection === state.selection) select({ ...selection, taskId });
+      }, "Задание в очереди. Печать не запущена.");
+      return;
+    }
+    // Допуск и разбор неподтверждённой попытки остаются в общем окне запуска.
     if (action === "open-launch" || action === "resolve-launch") {
       const taskId = btn.dataset.task;
-      if (taskId) openLaunchModal(taskId);
+      if (taskId) openLaunchModal(taskId, { printerId: btn.dataset.printer || null });
       return;
     }
     const id = btn.dataset.id;
-    if (action === "import") void run(btn, () => apiPost("/api/print/slicing/presets/import"), "Пресеты импортированы, Владыка");
+    if (action === "import") {
+      void confirmAction({
+        title: "Импортировать пресеты?",
+        body: "Владыка, каталог изменится. Если состав набора стал несовместимым, его утверждение будет снято.",
+        cta: "Импортировать"
+      }).then((ok) => {
+        if (ok && !busy) void run(btn, () => apiPost("/api/print/slicing/presets/import"), "Пресеты импортированы, Владыка");
+      });
+    }
     else if (action === "approve") void run(btn, () => apiPost(`/api/print/slicing/profile-sets/${id}/approve`), "Набор утверждён — воля ваша исполнена");
     // Каталог перерешил профили набора: создаём НОВЫЙ неутверждённый набор на
     // актуальных ревизиях. Прежний остаётся как есть и режет прежними настройками,
     // пока оператор не утвердит обновлённый.
     else if (action === "successor")
       void run(btn, () => apiPost(`/api/print/slicing/profile-sets/${id}/successor`), "Обновлённый набор создан — проверьте и утвердите его");
-    else if (action === "rerun") void run(btn, () => apiPost(`/api/print/slicing/variants/${id}/rerun`), "Слайсинг перезапущен — на этот раз всё будет безупречно");
+    else if (action === "rerun") {
+      const selection = state.selection;
+      void run(btn, async () => {
+        const { variant } = await apiPost(`/api/print/slicing/variants/${encodeURIComponent(id)}/rerun`, {});
+        if (selection === state.selection && selection.variantId === id) rememberSlice(selection, variant);
+      }, "Нарезка повторно отправлена на проверку");
+    }
     // Слайс → очередь. Повторное нажатие безопасно: сервер идемпотентен и не
     // создаёт второе задание, поэтому кнопку не нужно «защищать» на клиенте.
     else if (action === "promote")
@@ -282,21 +383,30 @@ function wireDelegates() {
       void run(btn, () => confirmFile(id), "Перенос файла подтверждён");
   });
 
-  // Переключатель типа цели в «Новом наборе»: показываем ровно один список
-  // (принтер или класс) и выключаем скрытый, чтобы он не попадал в отправку.
+  document.addEventListener("input", (e) => {
+    if (e.target.matches('[data-slice-form="create-set"] input[name="name"]')) state.editor.name = e.target.value;
+  });
+
   document.addEventListener("change", (e) => {
-    const radio = e.target.closest("[data-slice-target-type]");
-    if (radio && radio.form) {
-      applyTargetType(radio.form, radio.value);
-      return;
-    }
-    // Смена модели меняет и то, что стоит сказать о её собственных настройках:
-    // предупреждение «в проекте есть свои параметры» относится к КОНКРЕТНОМУ
-    // файлу, и оставлять на экране чужое — хуже, чем не показывать ничего.
-    const model = e.target.closest('[data-slice-form="slice"] select[name="artifactId"]');
-    if (model) {
-      state.sliceFormArtifactId = model.value;
+    const form = e.target.closest("[data-slice-form]");
+    if (!form) return;
+    const { name, value } = e.target;
+    if (form.dataset.sliceForm === "slice") {
+      const key = name === "profileSetId" ? "setId" : name;
+      select(changeSelection(state, { [key]: value }));
       render();
+    } else if (name !== "name") {
+      const draft = state.editor;
+      // A different machine can invalidate both dependent profiles. Never
+      // silently pick the first calibration, even if only one remains.
+      if (name === "targetType") state.editor = { name: draft.name, targetType: value };
+      else if (name === "printer" || name === "printerClass") {
+        state.editor = { name: draft.name, targetType: draft.targetType, [name]: value };
+      } else {
+        if (name === "machine") draft.process = draft.filament = "";
+        draft[name] = value;
+      }
+      void previewSet();
     }
   });
 
@@ -323,9 +433,23 @@ function wireDelegates() {
         toast(built.error, "toast-danger");
         return;
       }
-      void run(submitBtn, () => apiPost("/api/print/slicing/profile-sets", built.payload), "Набор создан и представлен на проверку, Владыка");
-    } else if (kind === "slice") {
-      void run(submitBtn, () => apiPost("/api/print/slicing/slice", data), "Слайсинг начат — я лично прослежу за каждым слоем");
+      if (!state.preview?.canCreate || submitBtn.disabled) return;
+      void run(submitBtn, async () => {
+        await apiPost("/api/print/slicing/profile-sets", built.payload);
+        state.editor = {};
+        state.preview = null;
+        $("#slice-editor").open = false;
+        $("#slice-sets").open = true;
+        $("#slice-sets").scrollIntoView({ block: "nearest" });
+      }, "Набор создан. Проверьте и утвердите его отдельно.");
+    } else if (kind === "slice" && submitBtn && !submitBtn.disabled) {
+      const selection = state.selection;
+      const flow = slicingFlow(state);
+      if (flow.current !== "slice" || flow.variant || flow.taskId) return;
+      void run(submitBtn, async () => {
+        const { variant } = await requestSlice(flow);
+        if (state.selection === selection) rememberSlice({ ...selection, ...sliceSource(flow.item) }, variant);
+      }, "Запрос на нарезку принят");
     }
   });
 
@@ -343,20 +467,10 @@ function wireDelegates() {
   });
 }
 
-// Показывает выбранный список цели и прячет+выключает другой (disabled select не
-// попадает в FormData и не мешает нативной валидации).
-function applyTargetType(form, type) {
-  const isClass = type === "class";
-  for (const [kind, wrapper] of [
-    ["printer", form.querySelector('[data-target-input="printer"]')],
-    ["class", form.querySelector('[data-target-input="class"]')]
-  ]) {
-    if (!wrapper) continue;
-    const active = (kind === "class") === isClass;
-    wrapper.hidden = !active;
-    const sel = wrapper.querySelector("select");
-    if (sel) sel.disabled = !active;
-  }
+// Keep the accepted job visible even if the following variants read fails.
+function rememberSlice(selection, variant) {
+  state.variants = [variant, ...state.variants.filter((v) => v.id !== variant.id)];
+  select({ ...selection, variantId: variant.id });
 }
 
 /* Ручной перенос подтверждается ИМЕНЕМ: без него сервер откажет (подтверждение
@@ -392,15 +506,22 @@ async function reprintAndLaunch(path) {
 
 async function run(btn, fn, okMsg) {
   busy = true;
+  const current = btn?.closest('[data-region="newSlice"]') && state.selection;
   if (btn) btn.disabled = true; // мгновенная блокировка конкретной кнопки/формы
   try {
     await fn();
+    if (current === state.selection) state.sliceError = null;
     toast(okMsg, "toast-ok");
   } catch (err) {
+    if (current === state.selection) state.sliceError = err.message;
     toast(`Простите, Владыка — приказ не исполнен: ${esc(err.message || "причина неизвестна")}`, "toast-danger");
   } finally {
-    busy = false;
-    // Действие завершено — полная перерисовка сбросит disabled и очистит форму.
-    await loadAll({ full: true });
+    try {
+      await loadAll({ full: true });
+    } finally {
+      busy = false;
+      // An unchanged fragment keeps its DOM after a failed request.
+      if (btn?.isConnected) btn.disabled = false;
+    }
   }
 }

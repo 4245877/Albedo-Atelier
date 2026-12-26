@@ -5,8 +5,10 @@
 
 import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
-import { fmtDuration, fmtWhen } from "../../shared/format.js";
-import { createSetBlockReason, targetOptions } from "./formModel.js";
+import { artifactNames, fmtBytes, fmtDuration, fmtWhen } from "../../shared/format.js";
+import { projectSettingsNote } from "../newprint/view.js";
+import { printerChoices, variantPromotable } from "../newprint/model.js";
+import { createSetBlockReason, slicingFlow, targetOptions } from "./formModel.js";
 import { icon } from "../../shared/icons.js";
 
 const TYPE_LABEL = { machine: "Принтер", process: "Печать", filament: "Филамент" };
@@ -120,8 +122,6 @@ export function runtimeHtml(state) {
         <b>Среда OrcaSlicer</b>
         ${badge}${net}${build}${smoke}
         <span class="slice-spacer"></span>
-        <button type="button" class="btn btn-sm" data-slice-action="reload">${icon("refresh")}<span>Обновить</span></button>
-        <button type="button" class="btn btn-sm" data-slice-action="import">${icon("refresh")}<span>Импорт пресетов</span></button>
       </div>
       ${countRow}
       ${err}
@@ -149,7 +149,10 @@ export function profilesHtml(state) {
     .join("");
   return `
     <div class="slice-panel">
-      <div class="slice-panel-head"><b>Профили</b><span class="slice-hint">Профили хранятся неизменяемыми ревизиями; в набор попадают только активные</span></div>
+      <div class="slice-panel-head"><b>Профили</b>
+        <button type="button" class="btn btn-sm" data-slice-action="import">Импорт пресетов</button>
+      </div>
+      <p class="slice-hint">Импорт меняет каталог и может снять утверждение набора. В списке сохранены отдельные ревизии.</p>
       <div class="slice-cols">${cols}</div>
     </div>`;
 }
@@ -172,6 +175,7 @@ function profileRow(p) {
         <span class="slice-name">${esc(p.name)}</span>
         ${chip(esc(st.label), st.cls)}
       </div>
+      <span class="slice-hint">${esc(revisionHint(p))}</span>
       ${detail}
     </li>`;
 }
@@ -224,82 +228,74 @@ function setRow(s) {
     </li>`;
 }
 
+function revisionHint(p) {
+  const date = p.createdAt?.slice(0, 10).split("-").reverse().join(".");
+  return [date, p.source, p.id?.replace(/^prof_/, "").slice(0, 8)].filter(Boolean).join(" · ");
+}
+
 export function createSetHtml(state) {
-  // Набор утверждается только из active-профилей (иначе валидация даёт блокер).
-  // Поэтому выбираемы лишь active; неактивные показаны, но disabled и с причиной —
-  // чтобы не делать путь с заведомо неутверждаемым набором основным.
-  // Заменённая ревизия (каталог теперь разрешает те же байты иначе) — история:
-  // она ещё служит утверждённым на ней наборам, но новый набор на ней не строят.
-  const superseded = (p) => Boolean(p.metadata && p.metadata.supersededBy);
-  const active = (list) => list.filter((p) => p.status === "active" && !superseded(p));
-  const opts = (list) => {
-    const on = active(list)
-      .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
-      .join("");
-    const off = list
-      .filter((p) => p.status !== "active" && !superseded(p))
-      .map(
-        (p) => `<option value="${esc(p.id)}" disabled>${esc(p.name)} · ${esc(statusLabel(p.status))} (недоступен)</option>`
-      )
-      .join("");
-    return on + off;
-  };
-
-  const machines = state.profiles.filter((p) => p.type === "machine");
-  const processes = state.profiles.filter((p) => p.type === "process");
-  const filaments = state.profiles.filter((p) => p.type === "filament");
-  const missingActive = [];
-  if (!active(machines).length) missingActive.push("принтер");
-  if (!active(processes).length) missingActive.push("печать");
-  if (!active(filaments).length) missingActive.push("филамент");
-
-  const coverage = (state.runtime?.coverage || []).filter((c) => c.jobsSupported);
-  const { printers, classes } = targetOptions(coverage);
-  const printerOpts = printers
-    .map(
-      (c) =>
-        `<option value="${esc(c.printerId)}">${esc(c.printerName)}${c.hasActiveProfile ? "" : " · нет активного профиля"}</option>`
-    )
-    .join("");
-  const classOpts = classes.map((cls) => `<option value="${esc(cls)}">${esc(cls)}</option>`).join("");
-  const hasClasses = classes.length > 0;
-
-  // Причина, по которой набор создать нельзя (пустой список принтеров/coverage или
-  // нет active-профилей), — единый источник и текста, и блокировки кнопки. Молча
-  // отдавать пустую форму с невыбираемой целью нельзя.
-  const blockReason = createSetBlockReason(coverage, missingActive);
-  const note = blockReason
-    ? `<div class="slice-block">${icon("blocked")}${esc(blockReason)}</div>`
-    : `<div class="slice-hint">В набор попадают только active-профили; неактивные показаны, но недоступны для выбора. Цель — ровно одна: конкретный принтер или класс взаимозаменяемых принтеров.</div>`;
-  const disabledAttr = blockReason ? " disabled" : "";
-
+  const draft = state.editor || {};
+  const preview = state.preview;
+  const { printers, classes } = targetOptions((state.runtime?.coverage || []).filter((c) => c.jobsSupported));
+  const byClass = classes.length > 0 && draft.targetType === "class";
+  const hasTarget = byClass ? classes.includes(draft.printerClass) : printers.some((p) => p.printerId === draft.printer);
+  const choose = (value, label, current) =>
+    `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(label)}</option>`;
+  const missing = [];
+  const reasons = [];
+  const fields = Object.entries(TYPE_LABEL).map(([type, label]) => {
+    const profiles = state.profiles.filter((p) => p.type === type && !p.metadata?.supersededBy);
+    const counts = new Map();
+    for (const { name } of profiles) counts.set(name, (counts.get(name) || 0) + 1);
+    if (!profiles.some((p) => p.status === "active")) missing.push(label.toLowerCase());
+    const options = profiles.map((p) => {
+      const reason = p.status !== "active" ? statusLabel(p.status) : preview?.unavailable[p.id];
+      const title = counts.get(p.name) > 1 ? `${p.name} · ${revisionHint(p)}` : p.name;
+      if (reason) reasons.push(`<li>${esc(title)} — ${esc(reason)}</li>`);
+      return `<option value="${esc(p.id)}"${p.id === draft[type] ? " selected" : ""}${reason ? ' disabled' : ""}>
+        ${esc(title)}${reason ? ` · ${esc(reason)}` : ""}
+      </option>`;
+    }).join("");
+    const enabled = hasTarget && preview && (type === "machine" || (draft.machine && !preview.unavailable[draft.machine]));
+    return `<label>${type === "machine" ? "Профиль принтера" : label}
+      <select name="${type}" required${enabled ? "" : " disabled"}><option value="">Выберите профиль</option>${options}</select></label>`;
+  }).join("");
+  const block = createSetBlockReason(printers, missing) || state.previewError;
+  const findings = [...(preview?.blockers || []), ...(preview?.warnings || [])];
   return `
     <form class="slice-panel slice-form" data-slice-form="create-set">
       <div class="slice-panel-head"><b>Новый набор</b></div>
-      <div class="slice-grid">
-        <label>Имя<input type="text" name="name" required placeholder="K2 · PETG · Balance" /></label>
-        <label>Принтер профиля<select name="machine" required>${opts(machines)}</select></label>
-        <label>Печать<select name="process" required>${opts(processes)}</select></label>
-        <label>Филамент<select name="filament" required>${opts(filaments)}</select></label>
-      </div>
       <fieldset class="slice-target">
         <legend>Цель набора</legend>
-        <label class="slice-target-opt"><input type="radio" name="targetType" value="printer" data-slice-target-type checked /> Конкретный принтер</label>
-        <label class="slice-target-opt"><input type="radio" name="targetType" value="class" data-slice-target-type${hasClasses ? "" : " disabled"} /> Класс взаимозаменяемых принтеров${hasClasses ? "" : " · классы не заданы"}</label>
-        <label data-target-input="printer">Принтер<select name="printer">${printerOpts || `<option value="">—</option>`}</select></label>
-        <label data-target-input="class" hidden>Класс<select name="printerClass" disabled>${classOpts || `<option value="">—</option>`}</select></label>
+        ${classes.length ? `
+          <label class="slice-target-opt"><input type="radio" name="targetType" value="printer"${byClass ? "" : " checked"} /> Принтер</label>
+          <label class="slice-target-opt"><input type="radio" name="targetType" value="class"${byClass ? " checked" : ""} /> Класс</label>` : ""}
+        ${byClass
+          ? `<label>Класс принтеров<select name="printerClass" required><option value="">Выберите класс</option>
+            ${classes.map((c) => choose(c, c, draft.printerClass)).join("")}</select></label>`
+          : `<label>Целевой принтер<select name="printer" required><option value="">Выберите принтер</option>
+            ${printers.map((p) => choose(p.printerId, p.printerName, draft.printer)).join("")}</select></label>`}
       </fieldset>
-      ${note}
+      <div class="slice-grid">${fields}</div>
+      ${reasons.length ? `<details class="slice-details"><summary>Почему недоступны профили (${reasons.length})</summary>
+        <ul class="slice-findings">${reasons.join("")}</ul></details>` : ""}
+      <label>Имя набора<input type="text" name="name" value="${esc(draft.name || "")}" required placeholder="K2 · PETG · 0,4 мм" /></label>
+      <div role="status">
+        ${block ? `<div class="slice-block">${esc(block)}</div>`
+          : hasTarget && !preview ? '<div class="slice-hint">Проверяю совместимость…</div>'
+          : '<div class="slice-hint">Выберите активные профили. Новый набор нужно утвердить отдельно.</div>'}
+        ${findings.map((f) => `<div class="slice-warn">${esc(f.message)}</div>`).join("")}
+      </div>
       <div class="sch-edit-actions">
-        <button type="submit" class="btn btn-primary btn-sm"${disabledAttr}>Создать и проверить</button>
-        <span class="slice-hint">Проверка совместимости идёт сразу после создания.</span>
+        <button type="submit" class="btn btn-primary btn-sm"${!block && hasTarget && preview?.canCreate ? "" : " disabled"}>Создать набор</button>
       </div>
     </form>`;
 }
 
 export function variantsHtml(state) {
   if (!state.variants.length) return "";
-  const rows = state.variants.map((v) => variantRow(state, v)).join("");
+  const names = artifactNames(state.items);
+  const rows = state.variants.map((v) => variantRow(state, v, names)).join("");
   // aria-live: смена статусов (в очереди → слайсинг… → готово/ошибка) объявляется
   // скринридером без перефокусировки. Список нарезок накапливается за всё время
   // работы фермы, поэтому — с ограниченной высотой и своей прокруткой.
@@ -308,7 +304,8 @@ export function variantsHtml(state) {
     <ul class="slice-list slice-scroll" role="status" aria-live="polite">${rows}</ul></div>`;
 }
 
-function variantRow(state, v) {
+function variantRow(state, v, names, current = false) {
+  const model = names.get(v.sourceArtifactId) || shortId(v.sourceArtifactId);
   const st = VARIANT_STATE[v.state] || { label: v.state, cls: "info" };
 
   // Прослеживаемость: что именно нарезалось, из какого набора и на какой принтер —
@@ -320,7 +317,7 @@ function variantRow(state, v) {
       : "любой совместимый принтер";
   const facts = `
     <div class="slice-facts">
-      <span>Модель: ${esc(modelName(state, v.sourceArtifactId))}</span>
+      <span>Модель: ${esc(model)}</span>
       <span>Набор: ${esc(setName(state, v.profileSetId))}</span>
       <span>Принтер: ${esc(target)}</span>
     </div>`;
@@ -349,7 +346,7 @@ function variantRow(state, v) {
   const blockers = (v.blockers || []).map((b) => `<li class="slice-block-li">${icon("blocked")}${esc(b.message)}</li>`).join("");
   const findings = blockers || warnings ? `<ul class="slice-findings">${blockers}${warnings}</ul>` : "";
 
-  const err = v.error && v.state === "failed" ? `<div class="slice-block">${icon("blocked")}${esc(v.error)}</div>` : "";
+  const err = v.error && (v.state === "failed" || v.state === "blocked") ? `<div class="slice-block">${icon("blocked")}${esc(v.error)}</div>` : "";
 
   const when = fmtWhen(v.endedAt || v.updatedAt || v.createdAt);
   const timeRow = when ? `<div class="slice-when">Обновлено: ${esc(when)}</div>` : "";
@@ -358,17 +355,18 @@ function variantRow(state, v) {
   // сбрасывает результат прошлой попытки и ставит вариант в очередь заново.
   const rerunnable = v.state === "failed" || v.state === "blocked" || (v.state === "ready" && !v.outputArtifactId);
   const rerun = rerunnable
-    ? `<button type="button" class="btn btn-sm" data-slice-action="rerun" data-id="${esc(v.id)}">${icon("refresh")}<span>Повторить</span></button>`
+    ? `<button type="button" class="btn btn-sm" data-slice-action="rerun" data-id="${esc(v.id)}"${state.runtime?.runtime?.available === false ? " disabled" : ""}>${icon("refresh")}<span>Повторить нарезку</span></button>`
     : "";
   return `
     <li class="slice-item">
       <div class="slice-item-head">
-        <span class="slice-name" title="ID варианта: ${esc(v.id)}">${esc(modelName(state, v.sourceArtifactId))}</span>
+        <span class="slice-name" title="ID варианта: ${esc(v.id)}">${esc(model)}</span>
         ${chip(esc(st.label), st.cls, st.pulse)}
         <span class="slice-spacer"></span>
         ${rerun}
       </div>
-      ${facts}${metaRow}${out}${err}${findings}${timeRow}${promoteHtml(state, v)}
+      ${current ? "" : facts}${metaRow}${current && v.outputArtifactId ? "" : out}${err}${findings}
+      ${current ? "" : timeRow}${promoteHtml(state, v, current)}
     </li>`;
 }
 
@@ -395,7 +393,7 @@ const FINISHED_TASK = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 /* Состояния, в которых задание ещё принимает слайс (как promotion на сервере). */
 const PREPARABLE_TASK = new Set(["DRAFT", "QUEUED", "PLANNED", "NEEDS_REVIEW"]);
 
-export function promoteHtml(state, v) {
+export function promoteHtml(state, v, current = false) {
   if (v.state !== "ready" || !v.outputArtifactId) return "";
 
   // Последнее задание, собранное из этого варианта (повтор печати делает копию
@@ -416,7 +414,7 @@ export function promoteHtml(state, v) {
 
   // Честный статус анализа выходного файла: без завершённого schedulable-анализа
   // продвижение запрещено, и мы объясняем это, а не просто гасим кнопку.
-  const analysisReady = analysis && analysis.state === "ready" && analysis.verdict === "schedulable";
+  const analysisReady = variantPromotable(v, analysis);
   const analysisChip = !analysis
     ? chip("анализ G-code: нет", "warn")
     : analysis.state !== "ready"
@@ -448,11 +446,21 @@ export function promoteHtml(state, v) {
         <div class="slice-out">Задание: <code>${esc(promotedTask.title)}</code></div>
         ${outFindings}
         <button type="button" class="btn btn-primary btn-sm" data-slice-action="reprint-task"
-          data-id="${esc(promotedTask.id)}"${disabled}>${icon("refresh")}<span>Напечатать ещё раз</span></button>
+          data-id="${esc(promotedTask.id)}"${disabled}>${icon("refresh")}<span>В очередь ещё раз с тем же файлом</span></button>
       </div>`;
   }
 
   if (promotedTask) {
+    if (current) {
+      return `<div class="slice-promote">
+        <div class="slice-meta">${analysisChip} ${chip(label(promotedTask), "ok")}</div>
+        ${outFindings}
+        <div class="np-row">
+          <button type="button" class="btn btn-sm" data-act="task" data-task="${esc(promotedTask.id)}">Карточка задания</button>
+          <button type="button" class="btn btn-primary btn-sm" data-slice-action="open-launch" data-task="${esc(promotedTask.id)}"
+            data-printer="${esc(v.targetPrinterId || "")}">Открыть проверку запуска</button>
+        </div></div>`;
+    }
     // Состояние продвижения сохраняется на сервере, поэтому переживает F5.
     return `
       <div class="slice-promote">
@@ -474,7 +482,7 @@ export function promoteHtml(state, v) {
         <div class="slice-meta">${analysisChip} ${chip(`задание: ${label(owner)}`, "mute")}</div>
         ${outFindings}
         <button type="button" class="btn btn-primary btn-sm" data-slice-action="reprint-variant"
-          data-id="${esc(v.id)}"${disabled}>${icon("refresh")}<span>Напечатать по этому варианту</span></button>
+          data-id="${esc(v.id)}"${disabled}>${icon("refresh")}<span>Новое задание с этим файлом</span></button>
       </div>`;
   }
 
@@ -588,109 +596,77 @@ function taskTitle(state, id) {
   return t ? t.title : shortId(id);
 }
 
-function fmtBytes(bytes) {
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} КБ`;
-  return `${Math.round(bytes / (1024 * 104.8)) / 10} МБ`;
-}
-
 export function newSliceHtml(state) {
-  const approvedSets = state.sets.filter((s) => s.approved);
-  if (!state.models.length || !approvedSets.length) {
-    const why = !state.models.length
-      ? "загрузите STL/3MF (раздел «Загрузка»)"
-      : "утвердите хотя бы один набор профилей";
-    return `<div class="slice-panel"><div class="slice-panel-head"><b>Запуск слайсинга</b></div>
-      <div class="slice-empty">Чтобы запустить: ${why}.</div></div>`;
+  const flow = slicingFlow(state);
+  const { item, printer, set, kind, recipes, hold, variant } = flow;
+  const next = item?.status?.next;
+  const printers = printerChoices(state.runtime?.coverage, state.sets, kind);
+  const select = (name, label, value, options, prompt, disabled = false) =>
+    `<label>${label}<select name="${name}" required${disabled ? " disabled" : ""}>
+      <option value="">${prompt}</option>
+      ${options.map(([id, text]) => `<option value="${esc(id)}"${value === id ? " selected" : ""}>${esc(text)}</option>`).join("")}
+    </select></label>`;
+  const names = artifactNames(state.items);
+  const files = [...names];
+  const upload = `<button type="button" class="btn btn-sm" data-goto="uploads">${icon("upload")}<span>Загрузить файл</span></button>`;
+  const missing = !item && state.selection.artifactId && !state.errors.includes("модели");
+  const fields = files.length ? `
+    <div class="slice-grid">
+      ${select("artifactId", "Файл", item?.artifact.id, files, "Выберите файл")}
+      ${select("printerId", "Принтер", printer?.printerId, printers.map((p) => [p.printerId, p.name]), "Выберите принтер", !item)}
+      ${flow.skipSlicing ? "" : select("profileSetId", "Утверждённый набор", set?.id,
+        recipes.map((s) => [s.id, s.name]), printer && !recipes.length ? "Нет подходящего набора" : "Выберите набор", !printer || !recipes.length)}
+    </div>` : "";
+  let action;
+  if (!item) {
+    const hint = missing ? "Выбранного файла больше нет в библиотеке. Выберите другой или загрузите его заново."
+      : files.length ? "Выберите модель или готовый файл."
+      : state.errors.includes("модели") ? "Не удалось получить список файлов." : "В библиотеке пока нет файлов.";
+    action = `<span class="${missing ? "slice-warn" : "slice-hint"}" role="status">${hint}</span>${upload}`;
+  } else if (hold || !kind) {
+    action = `<span class="slice-hint">${esc(hold?.text || "Проверьте анализ файла в «Загрузке».")}</span>
+      ${hold?.kind === "wait" ? "" : `<button type="button" class="btn btn-primary btn-sm" data-goto="uploads" data-artifact-id="${esc(item.artifact.id)}">${esc(next?.label || "Открыть файл")}</button>`}`;
+  } else if (!printers.length) {
+    action = '<span class="slice-warn">Нет принтеров с поддержкой печати.</span>';
+  } else if (flow.skipSlicing) {
+    const queued = flow.taskId;
+    action = queued
+      ? `<span class="slice-hint">В очереди. Печать не запущена.</span>
+         <button type="button" class="btn btn-primary btn-sm" data-slice-action="open-launch" data-task="${esc(queued)}" data-printer="${esc(printer?.printerId || "")}"${printer ? "" : " disabled"}>Открыть проверку запуска</button>`
+      : `<span class="slice-hint">Файл уже нарезан. Печать запускается отдельно.</span>
+         <button type="button" class="btn btn-primary btn-sm" data-slice-action="enqueue"${printer && next?.kind === "enqueue" && next.taskId ? "" : " disabled"}>Добавить в очередь</button>`;
+  } else if (printer && !recipes.length) {
+    action = `<span class="slice-warn">Для этого принтера нет утверждённого набора.</span>
+      <button type="button" class="btn btn-sm" data-slice-action="new-set">Создать набор</button>`;
+  } else {
+    const down = state.runtime?.runtime?.available === false;
+    action = down && !variant?.outputArtifactId
+      ? `<span class="slice-block">OrcaSlicer недоступен. ${esc(state.runtime.runtime.error || "Откройте диагностику.")}</span>` : "";
+    if (!variant || !set) {
+      action += `<button type="submit" class="btn btn-primary btn-sm"${!set || down ? " disabled" : ""}>${icon("slice")}<span>Нарезать</span></button>`;
+    }
   }
-  const chosen = state.sliceFormArtifactId;
-  const modelOpts = state.models
-    .map(
-      (m) =>
-        `<option value="${esc(m.artifact.id)}"${m.artifact.id === chosen ? " selected" : ""}>${esc(
-          m.artifact.name
-        )}</option>`
-    )
-    .join("");
-  const setOpts = approvedSets.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");
-
-  // Runtime заведомо недоступен — не даём запустить и не показываем ложный успех:
-  // такой слайс воркер всё равно переведёт в blocked. Блокируем кнопку и объясняем,
-  // как восстановить среду. (available === null/unknown не блокируем — решает сервер.)
-  const runtimeDown = state.runtime?.runtime?.available === false;
-  const runtimeMsg = state.runtime?.runtime?.error;
-  const runtimeState = state.runtime?.runtime?.state;
-  const runtimeLabel = (RUNTIME_STATE[runtimeState] || {}).label || "недоступен";
-  const runtimeBlock = runtimeDown
-    ? `<div class="slice-block" id="slice-runtime-block">${icon("blocked")}OrcaSlicer: ${esc(runtimeLabel)} — запуск невозможен${runtimeMsg ? `: ${esc(runtimeMsg)}` : ""}.
-         Восстановите среду (проверьте контейнер OrcaSlicer, затем «Импорт пресетов») и повторите.</div>`
-    : "";
-  // Причина блокировки доступна скринридеру через aria-describedby, а не только title.
-  const disabledAttr = runtimeDown
-    ? ' disabled title="OrcaSlicer недоступен" aria-describedby="slice-runtime-block"'
-    : "";
-
+  const plate = item?.status?.plates?.selectedIndex;
   return `
-    <form class="slice-panel slice-form" data-slice-form="slice">
-      <div class="slice-panel-head"><b>Запуск слайсинга</b></div>
-      <div class="slice-grid">
-        <label>Модель<select name="artifactId" required>${modelOpts}</select></label>
-        <label>Набор профилей<select name="profileSetId" required>${setOpts}</select></label>
+    <form class="slice-panel slice-form slice-prepare" data-slice-form="slice">
+      <div class="slice-panel-head"><b>Подготовка печати</b>
+        <button type="button" class="btn btn-sm" data-slice-action="reload">${icon("refresh")}<span>Обновить</span></button>
       </div>
-      ${projectSettingsNote(state)}
-      ${runtimeBlock}
-      <div class="sch-edit-actions">
-        <button type="submit" class="btn btn-primary btn-sm"${disabledAttr}>Нарезать</button>
-      </div>
-    </form>`;
-}
-
-/* ── Собственные настройки проекта 3MF ──────────────────────────
-
-   Проект, экспортированный из слайсера, несёт внутри свой принтер, материал,
-   сопло и высоту слоя. Мы их НЕ применяем — нарезка идёт по выбранному здесь
-   набору профилей, и это правильно: чужой машинный профиль не проверен и
-   доверять его скоростям и температурам нельзя. Неправильно было молчать об
-   этом: оператор, аккуратно настроивший проект, узнавал о подмене по результату.
-
-   Поэтому анализатор читает настройки проекта (только читает — ничего оттуда не
-   применяется), а здесь они показаны рядом с выбором профиля, чтобы решение
-   принималось со знанием обоих вариантов. */
-function projectSettingsNote(state) {
-  // Показываем для той модели, которая реально выбрана в форме; до первого
-  // взаимодействия это первая в списке — та же, что отправится по «Нарезать».
-  const chosenId = state.sliceFormArtifactId || state.models[0]?.artifact?.id;
-  const model = state.models.find((m) => m.artifact?.id === chosenId);
-  const project = model?.analysis?.data?.projectSettings;
-  if (!project) return "";
-  const parts = [];
-  if (project.printer) parts.push(["Принтер проекта", project.printer]);
-  if (project.material) parts.push(["Материал", project.material]);
-  if (project.nozzleMm != null) parts.push(["Сопло", `${project.nozzleMm} мм`]);
-  if (project.layerHeightMm != null) parts.push(["Высота слоя", `${project.layerHeightMm} мм`]);
-  if (!parts.length) return "";
-
-  return `
-    <div class="slice-project">
-      ${icon("info")}
-      <div>
-        <b>В проекте обнаружены собственные настройки печати.</b>
-        Они не применяются — нарезка пойдёт по выбранному набору профилей системы.
-        <dl class="slice-project-list">
-          ${parts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}
-        </dl>
-      </div>
-    </div>`;
+      ${fields}
+      ${plate == null ? "" : `<span class="slice-hint">Выбрана пластина №${esc(plate)}</span>`}
+      ${kind === "model" && !flow.skipSlicing ? projectSettingsNote(item) : ""}
+      ${action ? `<div class="np-row">${action}</div>` : ""}
+      ${state.sliceError ? `<div role="alert" class="slice-block">${esc(state.sliceError)}</div>` : ""}
+    </form>
+    ${item && variant && set && !hold ? `<div class="slice-panel slice-current" role="status">
+      <div class="slice-panel-head"><b>Результат</b></div>
+      <ul class="slice-list">${variantRow(state, variant, names, true)}</ul></div>` : ""}`;
 }
 
 /* Дружелюбные имена вместо голых ID — из уже загруженного state. */
 function setName(state, id) {
   const s = state.sets.find((x) => x.id === id);
   return s ? s.name : shortId(id);
-}
-function modelName(state, id) {
-  const m = state.models.find((x) => x.artifact && x.artifact.id === id);
-  return m && m.artifact ? m.artifact.name : shortId(id);
 }
 function printerName(state, id) {
   const cov = (state.runtime && state.runtime.coverage) || [];

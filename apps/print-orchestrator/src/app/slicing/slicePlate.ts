@@ -4,6 +4,7 @@ import {
   readPlateSelection,
   type PlateView
 } from "../../domain/print/plateSelection";
+import type { SliceVariant } from "../../domain/slicing/types";
 import type { Artifact, ArtifactAnalysis } from "../../domain/print/types";
 import type { Dimensions } from "../../domain/scheduling/compatibility";
 
@@ -82,6 +83,13 @@ export function resolvePlateForSlice(
     };
   }
   return { plate: selection.plate };
+}
+
+/** Both the selected ID and Orca's position must still match the cache key.
+ * Legacy multi-plate variants have no proof of which plate was actually cut. */
+export function matchesSlicePlate(variant: SliceVariant, plate: PlateView | null): boolean {
+  return (variant.metadata.plateIndex ?? null) === (plate?.index ?? null) &&
+    (variant.metadata.plateSliceIndex ?? null) === (plate?.sliceIndex ?? null);
 }
 
 /** The plate the current selection names, when it is valid; else null. */

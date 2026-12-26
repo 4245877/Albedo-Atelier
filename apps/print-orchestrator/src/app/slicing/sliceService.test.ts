@@ -13,6 +13,7 @@ import type { ProfileRevision, ProfileType } from "../../domain/slicing/types";
 import { openPrintQueueStore } from "../../infra/db/store";
 import { ArtifactStorage } from "../../infra/storage/artifactStorage";
 import { ArtifactService } from "../artifacts/artifactService";
+import { PrintQueueService } from "../printQueue/printQueueService";
 import { ProfileService, type SlicerPrinterRef } from "./profileService";
 import { SliceService } from "./sliceService";
 import { FAKE_ORCA_GCODE, FakeOrcaRunner } from "./testkit/fakeOrcaRunner";
@@ -426,6 +427,48 @@ test("slicing never touches the legacy queue (no QueueEntry created)", async () 
   assert.deepEqual(store.repositories.queue.listOpen(), []);
 });
 
+test("set preview checks hardware and declared compatibility without saving or choosing by name", () => {
+  const { machine, filament } = seedActiveTrio();
+  const target = { printerId: "creality-k2" };
+  const other = insertRevision("machine", "PETG", { printer_model: "Bambu Lab A1" });
+  const oversize = insertRevision("machine", "K2", { nozzle_diameter: ["0.6"] });
+  const first = profiles.previewSet(target);
+  assert.match(first.unavailable[other.id], /Bambu Lab A1/);
+  assert.match(first.unavailable[oversize.id], /Сопло/);
+  assert.equal(first.canCreate, false);
+  store.repositories.profileRevisions.update({ ...machine, metadata: { inheritanceChain: ["Base K2", machine.name] } });
+  const wrong = insertRevision("process", "K2 PETG", { compatible_printers: ["Base A1"] });
+  const right = insertRevision("process", "K2 PLA", { compatible_printers: ["Base K2"] });
+  const selection = { ...target, machineRevisionId: machine.id, filamentRevisionId: filament.id };
+  const blocked = profiles.previewSet({ ...selection, processRevisionId: wrong.id });
+  assert.equal(blocked.canCreate, false);
+  assert.match(blocked.unavailable[wrong.id], /Base A1/);
+  assert.equal(blocked.blockers[0].code, "declared_incompatible_printer");
+  const preview = profiles.previewSet({ ...selection, processRevisionId: right.id });
+  assert.equal(preview.canCreate, true);
+  assert.deepEqual(profiles.listSets(), []);
+  const saved = profiles.createSet({ ...selection, processRevisionId: right.id, name: "test" });
+  assert.equal(saved.approved, false);
+  assert.deepEqual(saved.warnings, preview.warnings);
+  assert.deepEqual(saved.blockers, preview.blockers);
+});
+
+test("saving and approving re-check the printer after a successful preview", () => {
+  const { machine, process, filament } = seedActiveTrio();
+  const target = { ...PRINTERS[0] };
+  const service = new ProfileService(store, runner, () => [target]);
+  const input = { name: "Test", printerId: target.id, machineRevisionId: machine.id,
+    processRevisionId: process.id, filamentRevisionId: filament.id };
+  assert.equal(service.previewSet(input).canCreate, true);
+  target.nozzleMm = 0.6;
+  const saved = service.createSet(input);
+  assert.equal(saved.validation, "blocked");
+  target.nozzleMm = 0.4;
+  target.protocol = "anycubic-lan";
+  assert.throws(() => service.approveSet(saved.id));
+  assert.ok(service.getSet(saved.id).blockers.some((b) => b.code === "monitoring_only"));
+});
+
 test("createSet requires exactly one target and rejects an unknown printer id", () => {
   const { machine, process, filament } = seedActiveTrio();
   const base = {
@@ -692,6 +735,7 @@ test("class-scoped set: a heterogeneous class (only some printers fit) warns but
   assert.notEqual(set.validation, "blocked", JSON.stringify(set.blockers));
   assert.ok(set.warnings.some((w) => w.code === "printer_class_partial"));
   assert.equal(profiles.approveSet(set.id).approved, true);
+  assert.deepEqual(profiles.listSets()[0].compatiblePrinterIds, ["k2-mixed-ok"]);
 });
 
 test("class matching is case/space-insensitive", () => {
@@ -1282,6 +1326,7 @@ test("HIGH-06: the same STL bytes confirmed in different units are NOT served fr
   assert.equal(runner.lastScaleFactor, 1);
 
   artifacts.confirmModelScale(artifactId, { units: "inch" });
+  assert.throws(() => new PrintQueueService(store).promoteSliceVariant(asMm.id), /масштабе/);
   const asInch = await slice.createSlice({ artifactId, profileSetId: setId });
   await slice.whenIdle();
   assert.ok(!asInch.warnings.some((w) => w.code === "cache_hit"), "a 2-inch cube is not the 2 mm cube's G-code");
@@ -1326,4 +1371,24 @@ test("a unit changed between queueing and slicing does not silently re-scale the
     assert.equal(done.state, "blocked");
     assert.ok(done.blockers.some((b) => b.code === "scale_changed"));
   }
+});
+
+test("rerun cannot cut plate 2 under plate 1's cache key", async () => {
+  const artifactId = await ingested("swap.3mf", multiPlate3mf(2));
+  const profileSetId = await approvedSet();
+  artifacts.selectPlate(artifactId, { plateIndex: 1 });
+  const first = await slice.createSlice({ artifactId, profileSetId });
+  await slice.whenIdle();
+  assert.equal(runner.lastRequest?.plateIndex, 1);
+  artifacts.selectPlate(artifactId, { plateIndex: 2 });
+  const queue = new PrintQueueService(store);
+  assert.throws(() => queue.promoteSliceVariant(first.id), /Пластина/);
+  slice.rerun(first.id);
+  await slice.whenIdle();
+  assert.equal(runner.lastRequest?.plateIndex, 1);
+  assert.equal(slice.getVariant(first.id).state, "blocked");
+  const second = await slice.createSlice({ artifactId, profileSetId });
+  await slice.whenIdle();
+  assert.equal(runner.lastRequest?.plateIndex, 2);
+  assert.equal(slice.getVariant(second.id).state, "ready");
 });

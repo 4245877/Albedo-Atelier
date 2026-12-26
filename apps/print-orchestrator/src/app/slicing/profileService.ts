@@ -71,6 +71,8 @@ export interface PrinterCoverage {
   activeProfileName: string | null;
 }
 
+type ProfileSetView = ProfileSet & { compatiblePrinterIds?: string[] };
+
 export interface SlicingRuntimeReport {
   runtime: OrcaRuntimeStatus;
   profileCounts: { active: number; quarantined: number; invalid: number; total: number };
@@ -122,11 +124,11 @@ export class ProfileService {
 
   // ── Profile sets ─────────────────────────────────────────────────────────────
 
-  listSets(): ProfileSet[] {
+  listSets(): ProfileSetView[] {
     return this.store.repositories.profileSets.list().map((s) => this.refreshedForDisplay(s));
   }
 
-  getSet(id: string): ProfileSet {
+  getSet(id: string): ProfileSetView {
     const set = this.store.repositories.profileSets.getById(id);
     if (!set) throw new NotFoundError(`Набор профилей «${id}»`);
     return this.refreshedForDisplay(set);
@@ -147,7 +149,7 @@ export class ProfileService {
    * an explicit "re-validate" note. Pure — it never writes (see {@link revalidateSets}
    * for the persisted, audited counterpart run after an import).
    */
-  private refreshedForDisplay(set: ProfileSet): ProfileSet {
+  private refreshedForDisplay(set: ProfileSet): ProfileSetView {
     const findings = this.validateStoredSet(set);
     const validation = validationStatus(findings);
     const blockers = [...findings.blockers];
@@ -163,7 +165,46 @@ export class ProfileService {
       }
       approved = false;
     }
-    return { ...set, validation, warnings: findings.warnings, blockers, approved };
+    const display = { ...set, validation, warnings: findings.warnings, blockers, approved };
+    if (!set.printerClass || !approved || !findings.warnings.some((w) => w.code === "printer_class_partial")) return display;
+    // A class may contain both 0.4 and 0.6 mm machines. Class approval alone
+    // does not tell the operator which members can actually use this recipe.
+    const members = setMembersOf(
+      this.getProfile(set.machineRevisionId), this.getProfile(set.processRevisionId), this.getProfile(set.filamentRevisionId)
+    );
+    const compatiblePrinterIds = this.printersOfClass(set.printerClass)
+      .filter((p) => !validateProfileSet({ ...members, target: targetOf(p) }).blockers.length)
+      .map((p) => p.id);
+    return { ...display, compatiblePrinterIds };
+  }
+
+  /** Evaluate the choices in order. Missing later fields are normal during editing.
+   * No set, approval or audit record is created by this read. */
+  previewSet(input: Partial<CreateProfileSetInput>) {
+    const target = this.setTarget(input);
+    const machine = input.machineRevisionId ? this.requireRevision(input.machineRevisionId, "machine") : null;
+    const process = input.processRevisionId ? this.requireRevision(input.processRevisionId, "process") : null;
+    const filament = input.filamentRevisionId ? this.requireRevision(input.filamentRevisionId, "filament") : null;
+    const unavailable: Record<string, string> = {};
+    for (const rev of this.listProfiles()) {
+      if (rev.status !== "active" || supersededBy(rev)) continue;
+      if (rev.type !== "machine" && !machine) continue;
+      const check = this.validateMembers(
+        rev.type === "machine" ? rev : machine,
+        rev.type === "process" ? rev : null,
+        rev.type === "filament" ? rev : null,
+        target
+      );
+      const blocker = check.blockers.find((b) => b.code !== "member_missing");
+      if (blocker) unavailable[rev.id] = blocker.message;
+    }
+    const findings = this.validateMembers(machine, process, filament, target);
+    const blockers = findings.blockers.filter((b) => b.code !== "member_missing");
+    for (const rev of [machine, process, filament]) {
+      if (rev && supersededBy(rev)) blockers.push(finding(SUPERSEDED_CODE, `Профиль «${rev.name}» заменён. Выберите актуальную ревизию.`));
+    }
+    const complete = Boolean(machine && process && filament);
+    return { unavailable, blockers, warnings: complete ? findings.warnings : [], canCreate: complete && !blockers.length };
   }
 
   /** Creates a profile set (unapproved), running compatibility validation up front. */
@@ -183,25 +224,7 @@ export class ProfileService {
         );
       }
     }
-    // Exactly one target: a concrete printer (printerId) OR a class (printerClass),
-    // never both and never neither — an ambiguous or absent target cannot be
-    // validated against real hardware.
-    if (Boolean(input.printerId) === Boolean(input.printerClass)) {
-      throw new ValidationError(
-        "Укажите ровно одну цель: либо конкретный принтер (printerId), либо класс (printerClass)"
-      );
-    }
-    // A concrete target must exist in the farm — a slice for a phantom printer is meaningless.
-    if (input.printerId) {
-      const printer = this.listPrinters().find((p) => p.id === input.printerId);
-      if (!printer) throw new NotFoundError(`Принтер «${input.printerId}» не найден в конфигурации фермы`);
-      assertPrintTarget(printer);
-    }
-
-    const findings = this.validate(machine, process, filament, {
-      printerId: input.printerId ?? null,
-      printerClass: input.printerClass ?? null
-    });
+    const findings = this.validate(machine, process, filament, this.setTarget(input));
     const validation = validationStatus(findings);
     const iso = this.nowIso();
     const actor = input.actor ?? "operator";
@@ -450,6 +473,25 @@ export class ProfileService {
 
   // ── Internals ────────────────────────────────────────────────────────────────
 
+  private setTarget(input: Pick<CreateProfileSetInput, "printerId" | "printerClass">) {
+    // Exactly one target: a concrete printer (printerId) OR a class (printerClass),
+    // never both and never neither — an ambiguous or absent target cannot be
+    // validated against real hardware.
+    if (Boolean(input.printerId) === Boolean(input.printerClass)) {
+      throw new ValidationError(
+        "Укажите ровно одну цель: либо конкретный принтер (printerId), либо класс (printerClass)"
+      );
+    }
+    // A concrete target must exist in the farm — a slice for a phantom printer is meaningless.
+    if (input.printerId) {
+      const printer = this.listPrinters().find((p) => p.id === input.printerId);
+      if (!printer) throw new NotFoundError(`Принтер «${input.printerId}» не найден в конфигурации фермы`);
+      assertPrintTarget(printer);
+    }
+
+    return { printerId: input.printerId ?? null, printerClass: input.printerClass ?? null };
+  }
+
   private requireRevision(id: string, type: ProfileType): ProfileRevision {
     const rev = this.store.repositories.profileRevisions.getById(id);
     if (!rev) throw new NotFoundError(`Профиль «${id}»`);
@@ -503,6 +545,9 @@ export class ProfileService {
       const findings = validateProfileSet({ ...members, target: printer ? targetOf(printer) : undefined });
       // A concrete target that no longer resolves to a farm printer (removed from
       // config after the set was created) cannot be validated → block approval.
+      if (printer && !capabilitiesOfProtocol(printer.protocol).supportsJobs) {
+        findings.blockers.push(finding("monitoring_only", `Принтер «${printer.name}» подключён только для наблюдения`));
+      }
       if (!printer) {
         findings.blockers.push(
           finding("target_printer_unknown", `Целевой принтер «${target.printerId}» не найден в конфигурации фермы`)
@@ -535,7 +580,9 @@ export class ProfileService {
   /** Farm printers whose interchangeability class matches `className` (case/space-insensitive). */
   private printersOfClass(className: string): SlicerPrinterRef[] {
     const want = normalizeClass(className);
-    return this.listPrinters().filter((p) => p.printerClass && normalizeClass(p.printerClass) === want);
+    return this.listPrinters().filter((p) =>
+      p.printerClass && normalizeClass(p.printerClass) === want && capabilitiesOfProtocol(p.protocol).supportsJobs
+    );
   }
 
   private nowIso(): string {

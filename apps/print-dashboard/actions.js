@@ -153,7 +153,7 @@ export function installActions({ getState, refresh }) {
     if (goto) {
       // Переход сам переключает режим: ссылка в «Оборудование» из Зала обязана
       // открыть «Работы», а не проскроллить к скрытой секции.
-      gotoSection(goto);
+      gotoSection(goto, el.dataset);
       return;
     }
 

@@ -8,7 +8,7 @@
 
    Чистый модуль (без DOM и сети), как и model.js. */
 
-import { STEPS, fileHold, fileKind, isSlicing, recipesFor, variantPromotable } from "./model.js";
+import { STEPS, fileHold, fileKind, isSlicing, recipesFor, selectedVariant, variantPromotable } from "./model.js";
 
 export const BATCH_STEPS = STEPS.map((s) => (s.id === "file" ? { ...s, label: "Модели" } : s));
 
@@ -23,6 +23,7 @@ export const BATCH_RESET = {
   setId: null,
   batchId: null,
   variants: {},
+  sources: {},
   refused: {},
   tasks: {},
   queued: false
@@ -104,7 +105,9 @@ export function resolveBatchFlow(selection, data) {
   const rows = ready.map((item) => {
     const id = item.artifact.id;
     const variantId = variants[id] || null;
-    const variant = variantId ? (data.variants || []).find((v) => v.id === variantId) || null : null;
+    const variant = selectedVariant({
+      ...sel.sources?.[id], printerId: sel.printerId, setId: sel.setId, variantId
+    }, item, data.variants);
     const output =
       variant && variant.outputArtifactId
         ? (data.outputs || []).find((o) => o.artifact && o.artifact.id === variant.outputArtifactId) || null
@@ -116,7 +119,7 @@ export function resolveBatchFlow(selection, data) {
       refused: refusedMap[id] || null,
       output,
       promotable: variantPromotable(variant, analysis),
-      taskId: variantId ? tasks[variantId] || null : null
+      taskId: variant ? tasks[variantId] || null : null
     };
   });
 
