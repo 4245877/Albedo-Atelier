@@ -615,7 +615,8 @@ export function evaluateCompatibility(
       // Only a genuine occupancy is «занят»; an unresolved start already said so
       // above, with the reason and the way out.
       if (evidence.heldByUnstartedRun !== true) {
-        warn("printer_busy", "Принтер сейчас занят — печать после освобождения");
+        warn("printer_busy", printer.online ? "Принтер сейчас занят — печать после освобождения"
+          : "Последний известный цикл занимал принтер. Текущее состояние неизвестно");
       }
       break;
     default:

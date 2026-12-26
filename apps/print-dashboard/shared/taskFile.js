@@ -1,3 +1,16 @@
+export const TASK_STATE = {
+  DRAFT: "черновик",
+  NEEDS_REVIEW: "нужна проверка",
+  QUEUED: "в очереди",
+  PLANNED: "запланировано",
+  ASSIGNED: "назначено принтеру",
+  DISPATCHING: "отправляется",
+  PRINTING: "печатается",
+  COMPLETED: "напечатано",
+  CANCELLED: "отменено",
+  FAILED: "сбой"
+};
+
 /** Same recovery action in the queue, matrix, task and launch dialogs. */
 export function missingFileHtml({ showReason = true } = {}) {
   return `<div class="slice-warn">

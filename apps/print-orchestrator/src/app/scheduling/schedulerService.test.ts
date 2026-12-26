@@ -10,6 +10,9 @@ import type {
 } from "../../domain/print/types";
 import type { ProfileRevision, ProfileSet, SliceVariant } from "../../domain/slicing/types";
 import { openPrintQueueStore } from "../../infra/db/store";
+import { openDatabase } from "../../infra/db/database";
+import { SqlitePrintQueueStore } from "../../infra/db/repositories";
+import { ANALYZER_VERSION } from "../artifacts/analyzers";
 import { establishClearBed } from "../dispatch/testkit/bed";
 import { PrintQueueService } from "../printQueue/printQueueService";
 import { declareSourceUnits } from "../slicing/testkit/source";
@@ -621,13 +624,26 @@ test("buildDraftPlan honours a pin and records it in the explanation", () => {
 
 // ── Night candidates ─────────────────────────────────────────────────────────
 
+// A forecast needs the same identity and analysis evidence as a night launch.
+// The generic planning fixtures intentionally omit them.
+function nightFile(db: PrintQueueStore, id: string, durationS = 3600) {
+  const task = insertGcodeTask(db, id, { unattended: true, durationS });
+  const repos = db.repositories;
+  const artifact = repos.artifacts.getById(task.artifactId!)!;
+  repos.artifacts.update({ ...artifact, sha256: "1".repeat(64) });
+  const analysis = repos.artifactAnalyses.latestForArtifact(artifact.id)!;
+  repos.artifactAnalyses.update({ ...analysis, analyzerVersion: ANALYZER_VERSION,
+    data: { ...analysis.data, printerModel: "P1" }, metadata: { analyzedSha256: "1".repeat(64) } });
+  return repos.tasks.update({ ...task, night: true, dayNightPreference: "night" });
+}
+
 test("night candidates: eligible tasks compete for one slot per printer, buffered + preliminary", () => {
   const db = store();
-  insertSlicedTask(db, "n1", "p1", { unattended: true, etaS: 3600 });
-  insertSlicedTask(db, "n2", "p1", { unattended: true, etaS: 7200 });
+  nightFile(db, "n1");
+  nightFile(db, "n2", 7200);
   const svc = makeService(db, [printer("p1", { materialRemainingSufficient: true })]);
   const report = svc.nightCandidates();
-  assert.equal(report.candidates.length, 1, "one slot per printer");
+  assert.equal(report.candidates.length, 1, JSON.stringify(report.rejected));
   const chosen = report.candidates[0];
   assert.equal(chosen.printerId, "p1");
   assert.ok(chosen.preliminary);
@@ -676,6 +692,7 @@ test("a config build volume that disagrees with the profile is a review, not sil
   const svc = makeService(db, [printer("p1", { buildVolume: { x: 250, y: 250, z: 250 } })]);
   const r = svc.compatibilityMatrix().rows[0].results[0];
   assert.equal(r.verdict, "review");
+  assert.deepEqual(r.profileVolume, { x: 300, y: 300, z: 300 });
   assert.ok(r.reviews.some((x) => x.code === "build_volume_conflict"));
 });
 
@@ -683,7 +700,8 @@ test("a config build volume that disagrees with the profile is a review, not sil
 
 test("night: a ready G-code task with a material override is eligible (no slice/profile needed)", () => {
   const db = store();
-  insertGcodeTask(db, "n1", { unattended: true }); // gcode, clean analysis, ETA 3600, no slice
+  const job = nightFile(db, "n1"); // gcode, clean analysis, ETA 3600, no slice
+  db.repositories.tasks.update({ ...job, pinnedPrinterId: "p1" });
   const svc = makeService(db, [printer("p1")]);
   // Unknown remaining material → rejected.
   assert.equal(svc.nightCandidates().candidates.length, 0);
@@ -692,6 +710,8 @@ test("night: a ready G-code task with a material override is eligible (no slice/
   const report = svc.nightCandidates();
   assert.equal(report.candidates.length, 1);
   assert.equal(report.candidates[0].taskId, "n1");
+  assert.equal(report.candidates[0].canStartNow, false);
+  assert.ok(report.candidates[0].startBlockers.some((reason) => reason.includes("вне ночного окна")));
 });
 
 test("setMaterialOverride refuses a printer the farm does not know", () => {
@@ -889,7 +909,7 @@ test("a printer held by an UNKNOWN canonical run is never a night candidate (fai
   svc.setMaterialOverride("p1", { coverageHours: 10 });
   const report = svc.nightCandidates();
   assert.equal(report.candidates.length, 0);
-  assert.ok(report.rejected.some((r) => r.reasons.some((x) => /стол не свободен/.test(x))));
+  assert.ok(report.rejected.some((r) => r.reasons.some((x) => /состояние стола неизвестно/.test(x))));
 });
 
 test("a printer held by a PENDING run is never planned as free-now", () => {
@@ -914,7 +934,7 @@ test("night gate: a non-positive slice/gcode ETA is unknown, never a known/negat
   const svc = makeService(db, [printer("p1", { materialRemainingSufficient: true })]);
   const report = svc.nightCandidates();
   assert.equal(report.candidates.length, 0);
-  assert.ok(report.rejected.some((r) => r.reasons.some((x) => /ETA неизвестна/.test(x))));
+  assert.ok(report.rejected.some((r) => r.reasons.some((x) => /длительность печати неизвестна/.test(x))));
 });
 
 // ── #13 / #14 planning hygiene ──────────────────────────────────────────────────
@@ -937,4 +957,87 @@ test("building a fresh draft supersedes an earlier outstanding draft (no orphans
   assert.equal(db.repositories.plans.getById(first.plan.id)?.state, "CANCELLED");
   assert.equal(second.plan.state, "DRAFT");
   assert.equal(db.repositories.plans.list().filter((p) => p.state === "DRAFT").length, 1);
+});
+
+test("night forecast uses the actual remaining window and dispatch rounding, including coverage", () => {
+  const db = store();
+  const job = nightFile(db, "edge");
+  let now = new Date("2026-07-18T06:18:00Z"); // exactly 72 minutes remain
+  const svc = makeService(db, [
+    printer("k2", { model: "P1" }), printer("a1", { model: "P1" }), printer("x", { jobsSupported: false })
+  ], config({ now: () => now }));
+  for (const id of ["k2", "a1", "x"]) svc.setMaterialOverride(id, { coverageHours: 1.2 });
+  const edge = svc.nightCandidates();
+  assert.equal(edge.candidates.length, 1, JSON.stringify(edge.rejected));
+  assert.equal(edge.candidates[0].bufferedEtaSeconds, 72 * 60);
+  assert.equal(edge.candidates[0].canStartNow, false);
+  assert.match(edge.candidates[0].startBlockers.join(), /принтер не назначен/);
+  assert.equal(edge.rejected.length, 2);
+  assert.ok(edge.rejected.find((r) => r.printerId === "x")?.reasons.some((reason) => /наблюден/.test(reason)));
+  const pinned = db.repositories.tasks.update({ ...job, pinnedPrinterId: "k2" });
+  const selected = svc.nightCandidates().candidates;
+  assert.deepEqual(selected.map((c) => c.printerId), ["k2"]);
+  const dispatch = svc.dispatchEligibility({ taskId: job.id, printerId: "k2", mode: "night" });
+  assert.deepEqual(selected[0].startBlockers, dispatch.reasons.filter((r) => r.severity === "blocker").map((r) => r.message));
+  assert.equal(selected[0].canStartNow, false, "device file has not been verified");
+  now = new Date("2026-07-18T06:19:00Z");
+  const short = svc.nightCandidates();
+  assert.equal(short.candidates.length, 0);
+  assert.ok(short.rejected[0].reasons.some((reason) => /оставшиеся 71/.test(reason)));
+  now = new Date("2026-07-18T06:18:00Z");
+  const any = db.repositories.tasks.update({ ...pinned, dayNightPreference: "any", night: false });
+  assert.equal(svc.nightCandidates().candidates.length, 0);
+  db.repositories.tasks.update({ ...any, dayNightPreference: "night", night: true, unattendedAllowed: false });
+  assert.equal(svc.nightCandidates().candidates.length, 0);
+});
+
+test("a missing pin, incompatible nozzle and stale telemetry do not receive night slots", () => {
+  const db = store();
+  const job = nightFile(db, "night-ready");
+  const p = { model: "P1", materialRemainingSufficient: true };
+  const svc = makeService(db, [printer("large", { ...p, nozzleMm: 0.6 }), printer("old", { ...p, telemetryAgeMs: 99999999 })]);
+  assert.equal(svc.nightCandidates().candidates.length, 0);
+  db.repositories.tasks.update({ ...job, pinnedPrinterId: "missing" });
+  assert.equal(makeService(db, [printer("p", p)]).nightCandidates().candidates.length, 0);
+});
+
+test("outside the window a forecast still has to fit the whole night, with the dispatch buffer", () => {
+  const db = store();
+  nightFile(db, "too-long", 501 * 60);
+  const svc = makeService(db, [printer("p1", { materialRemainingSufficient: true })]);
+  const report = svc.nightCandidates();
+  assert.equal(report.candidates.length, 0);
+  assert.match(report.rejected[0].reasons.join(), /длиннее всего ночного окна/);
+});
+
+test("a spool that covers the unbuffered job but not the reserve is insufficient", () => {
+  const db = store();
+  nightFile(db, "one-hour");
+  const svc = makeService(db, [printer("p1")]);
+  svc.setMaterialOverride("p1", { coverageHours: 1 });
+  const report = svc.nightCandidates();
+  assert.equal(report.candidates.length, 0);
+  assert.match(report.rejected[0].reasons.join(), /недостаточно материала/);
+});
+
+test("night forecast reads coverage once per printer without writing or changing dispatch eligibility", (t) => {
+  const sqlite = openDatabase(":memory:");
+  const db = new SqlitePrintQueueStore(sqlite);
+  t.after(() => db.close());
+  const job = nightFile(db, "fits");
+  db.repositories.tasks.update({ ...job, pinnedPrinterId: "p1" });
+  nightFile(db, "long", 7200);
+  const svc = makeService(db, [printer("p1")]);
+  const launch = () => svc.dispatchEligibility({ taskId: job.id, printerId: "p1", mode: "night" });
+  const original = launch();
+  assert.equal(svc.nightCandidates().candidates.length, 0);
+  svc.setMaterialOverride("p1", { coverageHours: 1.2 });
+  const reads = t.mock.method(db.repositories.materialOverrides, "listByPrinter");
+  sqlite.exec("PRAGMA query_only = ON");
+  const report = svc.nightCandidates();
+  assert.deepEqual(report.candidates.map((c) => c.taskId), ["fits"]);
+  assert.match(report.rejected[0].reasons.join(), /недостаточно материала/);
+  assert.deepEqual(svc.nightCandidates(), report);
+  assert.equal(reads.mock.callCount(), 2);
+  assert.deepEqual(launch(), original);
 });

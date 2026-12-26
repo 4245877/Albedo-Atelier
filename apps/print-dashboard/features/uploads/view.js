@@ -7,6 +7,7 @@ import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
 import { fmtBytes, fmtDuration } from "../../shared/format.js";
 import { icon } from "../../shared/icons.js";
+import { TASK_STATE } from "../../shared/taskFile.js";
 import { platesHtml } from "./plates.js";
 
 const VERDICT = {
@@ -332,20 +333,6 @@ function taskHtml(item) {
       <code>${esc(item.task.id)}</code>
     </div>${reason}`;
 }
-
-/* NEEDS_REVIEW/DRAFT — внутренние имена состояний; оператору нужны слова. */
-const TASK_STATE = {
-  DRAFT: "черновик",
-  NEEDS_REVIEW: "нужна проверка",
-  QUEUED: "в очереди",
-  PLANNED: "запланировано",
-  ASSIGNED: "назначено принтеру",
-  DISPATCHING: "отправляется",
-  PRINTING: "печатается",
-  COMPLETED: "напечатано",
-  CANCELLED: "отменено",
-  FAILED: "сбой"
-};
 
 function metaRows(a, item) {
   const d = a.data || {};

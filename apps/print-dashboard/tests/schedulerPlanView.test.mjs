@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { planHtml } from "../features/scheduler/view.js";
+import { planHtml, nightHtml, queueHtml, operationsHtml } from "../features/scheduler/view.js";
 
 /*
  * Разметка раздела рекомендаций (features/scheduler/view.js).
@@ -187,4 +187,66 @@ test("пустое предложение показано отдельно от
   assert.match(html, /Нет назначений и допустимых переносов/);
   assert.doesNotMatch(html, /data-sch-action="confirm"/);
   assert.match(html, /data-sch-action="recompute-all"/);
+});
+
+test("без плана видны номер, принтер и переход к текущей операции, приоритет остаётся в форме", () => {
+  const s = state();
+  const task = { id: "q", title: "Корпус", priority: 19, version: 1, state: "QUEUED", pinnedPrinterId: "p1", unattendedAllowed: true };
+  s.queue = [{ task, entry: { position: 20, version: 3 }, fileInfo: { kind: "executable" } }];
+  s.matrix.operations = ["previous", "current", "previous"].map((cycle, i) => ({
+    cycle, printerId: "p1", label: "Снять деталь", type: "PART_REMOVAL", id: "op-" + i, blocking: i !== 2
+  }));
+  const html = queueHtml(s);
+  assert.match(html, /sch-ord">1<.*[\s\S]*Закреплён · P1/);
+  assert.match(html, /Разрешено без присмотра/);
+  assert.match(html, /Снять деталь · блокируют запуск 2[\s\S]*data-goto="operations"/);
+  assert.doesNotMatch(html.split("<form")[0], /приоритет|19|порядок =/i);
+  assert.match(html, /«Не ранее»[\s\S]*при расчёте плана/);
+  const ops = operationsHtml(s);
+  assert.match(ops, /Текущий цикл · 1 · блокируют 1/);
+  assert.match(ops, /Прошлые циклы · 2 · блокируют 1/);
+  assert.match(ops, /op-0/);
+  assert.match(ops, /op-2/);
+});
+
+test("при потере связи незавершённый запуск остаётся главным действием", () => {
+  const s = state();
+  s.matrix.printers[0].online = false;
+  const task = { id: "q", title: "Корпус", version: 2, state: "DISPATCHING", pinnedPrinterId: "p1" };
+  s.queue = [{ task, entry: { version: 2 }, run: { state: "UNKNOWN", startedAt: null } }];
+  const html = queueHtml(s);
+  assert.match(html, /Запуск не подтверждён[\s\S]*data-act="launch" data-task="q"/);
+  assert.doesNotMatch(html, /data-goto="hardware"/);
+});
+
+test("неразмещённое видно до шкалы, старый снимок не выдаётся за открытые блокировки", () => {
+  const html = planHtml(state({
+    unplaced: [{ title: "Крышка", code: "PRINTER_RELEASE_UNKNOWN", reason: "Ожидается оператор" }],
+    timeline: [{ printerId: "p1", releaseCode: "RELEASE_UNKNOWN_SCHEDULE",
+      segments: Array.from({ length: 63 }, (_, i) => ({
+        kind: "unknown", label: "Снять модель", operationId: "op-" + i, operationType: "PART_REMOVAL", endMs: null
+      })) }]
+  }));
+  assert.ok(html.indexOf("Крышка") < html.indexOf("Шкала времени"));
+  assert.match(html, /Первичная причина неизвестна/);
+  assert.equal(html.match(/Снять модель/g).length, 1);
+  assert.match(html, /63 в расчёте/);
+  assert.equal(new Set(html.match(/op-\d+/g)).size, 63);
+  assert.doesNotMatch(html, /нет расписания|блокируют запуск/);
+});
+
+test("ночная сводка считает задания, не пары, и отличает прогноз от старта", () => {
+  const s = state();
+  const one = { taskId: "q1", title: "Кронштейн", printerId: "p1" };
+  s.night = { window: "21:30 – 07:30", safetyBufferRatio: 0.2,
+    candidates: [{ ...one, bufferedEtaSeconds: 4320, canStartNow: false, startBlockers: ["Вне окна"] }],
+    rejected: [{ ...one, printerId: "p2", reasons: ["Нет связи"] },
+      ...["p1", "p2"].map((printerId) => ({ taskId: "q2", title: "Вставка", printerId, reasons: ["Нет файла"] }))] };
+  const html = nightHtml(s);
+  assert.match(html, /Ночной подбор · кандидатов 1 из 2/);
+  for (const label of ["Кронштейн", "Вставка"]) assert.equal(html.split(label).length, 2);
+  assert.match(html, /1 ч 12 м с запасом/);
+  assert.match(html, /сейчас запуск не подтверждён/);
+  assert.match(html, /Вне окна/);
+  assert.match(html, /Нет связи/);
 });

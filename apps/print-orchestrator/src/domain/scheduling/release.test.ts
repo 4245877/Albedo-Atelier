@@ -288,6 +288,9 @@ test("a failed operation poisons the printer: a later computable one cannot repa
     nextOperatorSlot: nineToFive
   });
   assert.equal(out.get("p1")?.releaseAtMs, null);
+  assert.equal(out.get("p1")?.code, "RELEASE_BLOCKED_FAILED_OPERATION");
+  assert.deepEqual(out.get("p1")?.segments.map((s) => [s.unknownCause, s.operationCreatedAtMs]),
+    [["failed", NOW], ["chain", NOW + 1000]]);
 });
 
 test("a failed operation on one printer does not silently free another", () => {

@@ -2,79 +2,44 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { evaluateNightGate, selectNightSlots, type NightGateInput } from "./night";
+import { REASON, reason } from "../dispatch/reasons";
+import { evaluateNightWindowFit } from "./nightWindow";
 
-const config = { safetyBufferRatio: 0.2 };
+const config = "21:30 – 07:30";
+const nightWindowFit = evaluateNightWindowFit({
+  window: config, now: new Date("2026-11-01T22:00:00Z"), timeZone: "UTC", etaMinutes: 60, safetyBufferRatio: 0.2
+});
 
 function gate(over: Partial<NightGateInput> = {}): NightGateInput {
   return {
-    taskId: "t1",
-    printerId: "p1",
-    priority: 0,
-    needsSlicing: true,
-    readySliceVariant: true,
-    profileSetApproved: true,
-    gcodeReady: false,
-    etaSeconds: 3600,
-    materialSufficient: true,
-    telemetryFresh: true,
-    bedCycle: "CLEAR",
-    maintenanceBlockers: [],
-    unattendedAllowed: true,
-    ...over
+    taskId: "t1", printerId: "p1", priority: 0, materialSufficient: true,
+    preflight: { reasons: [], nightWindowFit }, ...over
   };
 }
 
-test("a fully-eligible night candidate passes and gets a buffered ETA flagged preliminary", () => {
+test("a ready executable needs no extra slice and uses the dispatch buffer exactly once", () => {
   const r = evaluateNightGate(gate(), config);
   assert.equal(r.eligible, true);
-  assert.equal(r.bufferedEtaSeconds, 4320); // 3600 * 1.2
+  assert.equal(r.bufferedEtaSeconds, 4320);
   assert.equal(r.preliminary, true);
 });
 
-test("no unattended permission fails the gate", () => {
-  const r = evaluateNightGate(gate({ unattendedAllowed: false }), config);
-  assert.equal(r.eligible, false);
-  assert.ok(r.blockers.some((b) => /без присмотра/.test(b)));
-});
+for (const code of [REASON.UNATTENDED_NOT_ALLOWED, REASON.BED_NOT_CLEAR, REASON.TELEMETRY_STALE,
+  REASON.PROFILE_SET_NOT_APPROVED, REASON.SLICE_VARIANT_MISSING, REASON.ANALYSIS_FAILED, REASON.UNKNOWN_ETA]) {
+  test(`the forecast honours dispatch blocker ${code}`, () => {
+    const r = evaluateNightGate(gate({ preflight: {
+      reasons: [reason(code, "blocker", code)], nightWindowFit: code === REASON.UNKNOWN_ETA ? null : nightWindowFit
+    } }), config);
+    assert.equal(r.eligible, false);
+    assert.deepEqual(r.blockers, [code]);
+    if (code === REASON.UNKNOWN_ETA) assert.equal(r.bufferedEtaSeconds, null);
+  });
+}
 
-test("a non-clear bed fails the gate", () => {
-  const r = evaluateNightGate(gate({ bedCycle: "AWAITING_CLEARANCE" }), config);
-  assert.equal(r.eligible, false);
-  assert.ok(r.blockers.some((b) => /стол не свободен/.test(b)));
-});
-
-test("an unknown material remainder fails the gate (never assumed sufficient)", () => {
-  const r = evaluateNightGate(gate({ materialSufficient: null }), config);
-  assert.equal(r.eligible, false);
-  assert.ok(r.blockers.some((b) => /остаток материала/.test(b)));
-});
-
-test("an unknown ETA fails the gate and yields no buffered time", () => {
-  const r = evaluateNightGate(gate({ etaSeconds: null }), config);
-  assert.equal(r.eligible, false);
-  assert.equal(r.bufferedEtaSeconds, null);
-});
-
-test("stale telemetry / unapproved set / no slice each fail the gate", () => {
-  assert.equal(evaluateNightGate(gate({ telemetryFresh: false }), config).eligible, false);
-  assert.equal(evaluateNightGate(gate({ profileSetApproved: false }), config).eligible, false);
-  assert.equal(evaluateNightGate(gate({ readySliceVariant: false }), config).eligible, false);
-});
-
-test("a ready G-code task is not blocked by slice/profile gates — only a clean analysis", () => {
-  // needsSlicing === false: no slice, no approved set, but a clean gcode analysis.
-  const ok = evaluateNightGate(
-    gate({ needsSlicing: false, readySliceVariant: false, profileSetApproved: false, gcodeReady: true }),
-    config
-  );
-  assert.equal(ok.eligible, true, "verified G-code passes without slicing infrastructure");
-
-  const noAnalysis = evaluateNightGate(
-    gate({ needsSlicing: false, readySliceVariant: false, profileSetApproved: false, gcodeReady: false }),
-    config
-  );
-  assert.equal(noAnalysis.eligible, false);
-  assert.ok(noAnalysis.blockers.some((b) => /G-code/.test(b)));
+test("a forecast needs enough known material even when launch preflight passed", () => {
+  for (const materialSufficient of [null, false]) {
+    assert.equal(evaluateNightGate(gate({ materialSufficient }), config).eligible, false);
+  }
 });
 
 test("selectNightSlots keeps exactly one candidate per printer and rejects the rest", () => {
@@ -84,7 +49,7 @@ test("selectNightSlots keeps exactly one candidate per printer and rejects the r
     gate({ taskId: "c", printerId: "p2", priority: 3 })
   ];
   const results = inputs.map((g) => evaluateNightGate(g, config));
-  const { chosen, rejected } = selectNightSlots(inputs, results);
+  const { chosen, rejected } = selectNightSlots(results);
   assert.equal(chosen.length, 2); // one per printer
   const p1 = chosen.find((c) => c.printerId === "p1")!;
   assert.equal(p1.taskId, "b"); // highest priority wins the single slot

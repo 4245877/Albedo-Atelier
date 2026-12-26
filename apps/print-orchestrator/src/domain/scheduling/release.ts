@@ -54,6 +54,8 @@ export interface ReleaseSegment {
   label: string;
   operationId?: string;
   operationType?: string;
+  unknownCause?: UnknownCause;
+  operationCreatedAtMs?: number;
 }
 
 /** What the machine itself is doing, independent of any human. */
@@ -320,6 +322,13 @@ function markUnknown(
   nowMs: number,
   poisoned: Set<string>
 ): void {
+  printer.segments.push({
+    kind: "unknown", startMs: fromMs ?? nowMs, endMs: null,
+    label: `${op.label} — срок неизвестен`, operationId: op.id, operationType: op.type,
+    unknownCause: cause, operationCreatedAtMs: op.createdAtMs
+  });
+  // A dependent operation must not erase the first unresolved cause.
+  if (poisoned.has(printer.printerId)) return;
   poisoned.add(printer.printerId);
   printer.releaseAtMs = null;
   printer.code = UNKNOWN_CODE[cause];
@@ -334,14 +343,6 @@ function markUnknown(
           ? `срок освобождения неизвестен: принтер занят без известного остатка времени, а затем требуется «${op.label}»`
           : `срок освобождения неизвестен: оператор занят предыдущей операцией с неизвестным сроком (далее «${op.label}»)`;
   printer.waitingForOperator = cause !== "machine";
-  printer.segments.push({
-    kind: "unknown",
-    startMs: fromMs ?? nowMs,
-    endMs: null,
-    label: `${op.label} — срок неизвестен`,
-    operationId: op.id,
-    operationType: op.type
-  });
 }
 
 /** The later of two instants; `null` (unknown) dominates. */

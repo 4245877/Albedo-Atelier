@@ -789,3 +789,52 @@ test("confirming an already-clear bed also settles leftover operations", () => {
   assert.equal(h.operations.getOperation(op.id).state, "COMPLETED");
   assert.equal(h.operations.printerHold("k2").free, true);
 });
+
+test("scheduler separates external cycles, historical confirmation cannot clear today's bed", () => {
+  const h = makeHarness();
+  const live = (id: string, status: "idle" | "printing", file: string) => ({
+    id, status, online: true, currentFile: file,
+    stateText: status === "idle" ? "complete" : "printing", updatedAt: h.clock.now.toISOString()
+  } as PrinterLiveStatus);
+  const evidence = new EvidenceResolver(new SchedulerContext(h.store, () => [], {
+    now: () => h.clock.now, runtimeAvailable: false, nightSafetyBufferRatio: 0.2,
+    nightWindow: "21:30 – 07:30", farmTimeZone: "UTC", unknownEtaAssumptionS: 3600
+  }));
+  for (const [id, count] of [["a1", 73], ["x", 50], ["k2", 81]] as const) {
+    let last = live(id, "idle", "");
+    for (let i = 0; i < count; i++) {
+      h.clock.now = new Date(h.clock.now.getTime() + 60000);
+      const file = `external-${i}.gcode`;
+      const printing = live(id, "printing", file);
+      h.lifecycle.observe(id, last, printing);
+      last = live(id, "idle", file);
+      h.lifecycle.observe(id, printing, last);
+      h.lifecycle.observe(id, last, last);
+      h.lifecycle.observe(id, last, { ...last, online: false, status: "offline" });
+    }
+    if (id === "k2") {
+      h.clock.now = new Date(h.clock.now.getTime() + 60000);
+      h.lifecycle.observe(id, last, live(id, "printing", "next.gcode"));
+    }
+  }
+  const taskId = addTask(h, "a.gcode");
+  const before = h.eligibilityFor(taskId, "manual");
+  assert.ok(before.reasons.some((r) => r.code === REASON.MANUAL_OPERATION_REQUIRED && r.severity === "blocker"));
+  const rows = evidence.compatibilityMatrix().operations;
+  assert.equal(rows.length, 204);
+  assert.equal(new Set(rows.map((op) => op.id)).size, 204);
+  assert.equal(rows.filter((op) => op.cycle === "previous").length, 202);
+  assert.deepEqual(rows.filter((op) => op.cycle === "current").map((op) => op.printerId), ["a1", "x"]);
+  assert.ok(rows.every((op) => op.blocking && op.state === "PENDING"));
+  assert.deepEqual(h.eligibilityFor(taskId, "manual"), before);
+  h.operations.complete(rows[0].id, { actor: "operator" });
+  assert.equal(h.store.repositories.bedCycles.latestByPrinter("a1")?.state, "AWAITING_CLEARANCE");
+  assert.equal(h.operations.openBlockingFor("a1").length, 72);
+  h.operations.complete(rows[72].id, { actor: "operator" });
+  assert.equal(h.store.repositories.bedCycles.latestByPrinter("a1")?.state, "CLEAR");
+  assert.equal(h.operations.getOperation(rows[1].id).state, "CANCELLED");
+  assert.equal(h.operations.getOperation(rows[2].id).state, "CANCELLED");
+  assert.equal(h.operations.openBlockingFor("a1").length, 0);
+  assert.equal(h.operations.openBlockingFor("k2").length, 81);
+  assert.deepEqual(h.startCalls, []);
+});

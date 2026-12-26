@@ -6,7 +6,7 @@ import { esc } from "../../util.js";
 import { chip, panel } from "../../shared/chips.js";
 import { fmtDate, fmtDuration, fmtTime, isoToInput } from "../../shared/format.js";
 import { icon } from "../../shared/icons.js";
-import { missingFileHtml } from "../../shared/taskFile.js";
+import { missingFileHtml, TASK_STATE } from "../../shared/taskFile.js";
 
 const VERDICT = {
   compatible: { label: "совместимо", cls: "ok" },
@@ -23,27 +23,101 @@ export function errorBanner(state) {
 }
 
 export function queueHtml(state) {
-  if (!state.queue.length) {
-    return panel("Очередь заданий", `<div class="slice-empty">Очередь пуста, Владыка — Назарик ожидает вашего слова. Соблаговолите добавить задание ниже.</div>`);
-  }
   const rows = state.queue.map((row, i) => queueRow(state, row, i)).join("");
-  return panel("Очередь заданий", `<ul class="slice-list sch-queue">${rows}</ul>`,
-    `<span class="slice-hint">порядок = приоритет планирования</span>`);
+  return panel(`Очередь заданий · ${state.queue.length}`,
+    `<p class="slice-hint">Для ручного запуска план не нужен. Порядок влияет на следующий расчёт.</p>
+     ${rows ? `<ol class="slice-list sch-queue">${rows}</ol>` : '<div class="slice-empty">Очередь пуста. Выберите файл в «Новой печати».</div>'}`,
+    `<button type="button" class="btn btn-sm btn-primary" data-goto="newprint">Новая печать</button>`);
+}
+
+function printerName(state, id) {
+  return state.matrix?.printers.find((p) => p.id === id)?.name || id || "—";
+}
+
+// The hall already polls launch readiness. Reuse its primary problem for the
+// same printer. Compatibility alone never promises a start.
+function queueStatus(state, row, matrixRow) {
+  const { task } = row;
+  const readiness = state.readiness?.find((r) => r.taskId === task.id);
+  const pin = task.pinnedPrinterId;
+  const assigned = row.assignment && !row.assignment.invalidatedAt &&
+    !["CANCELLED", "RELEASED", "PROPOSED"].includes(row.assignment.state) ? row.assignment.printerId : null;
+  const id = pin || assigned || readiness?.printerId || task.targetPrinter;
+  const printer = state.matrix.printers.find((p) => p.id === id || p.name === id);
+  const target = printer?.id || id;
+  const result = matrixRow?.results.find((r) => r.printerId === target) ||
+    (!id && matrixRow?.results.length === 1 ? matrixRow.results[0] : null);
+  const ready = !id || !readiness?.printerId || readiness.printerId === target ? readiness : null;
+  const problem = ready?.primaryProblem;
+  const operations = state.matrix.operations?.filter((op) => op.printerId === target && op.blocking) || [];
+  const label = pin ? `Закреплён · ${printerName(state, pin)}`
+    : `Без закрепления${id ? ` · ${printerName(state, target)}` : ""}`;
+  let issue = result?.blockers?.[0];
+  let severity = "error";
+  // While a start is unresolved the operator must check that attempt first,
+  // even if the printer has also stopped answering.
+  if (row.run ? row.run.startedAt === null && row.run.state !== "RUNNING" : ready?.state === "unconfirmed") {
+    return { label, html: `<div class="sch-next">${chip("Запуск не подтверждён", "warn")}
+      <button type="button" class="btn btn-sm" data-act="launch" data-task="${esc(task.id)}">Разобраться с запуском</button></div>` };
+  }
+  if (row.run || ready?.state === "running") {
+    return { label, html: `<div class="sch-next"><span class="slice-hint">${esc(ready?.summary || "Запуск уже выполняется")}</span>
+      <button type="button" class="btn btn-sm" data-act="task" data-task="${esc(task.id)}">Ход печати</button></div>` };
+  }
+  if (row.fileInfo?.kind === "missing" || problem?.code === "NO_FILE" || issue?.code === "no_file") {
+    return { label, html: `<div class="mx-reason">${missingFileHtml()}</div>` };
+  }
+  if (!state.matrix.printers.length && !pin) {
+    issue = { code: "printer_offline", message: "Нет доступных принтеров" };
+  } else if (pin && (!printer || printer.jobsSupported === false)) {
+    issue = { code: "monitoring_only", message: printer ? "Принтер только для наблюдения" : "Закреплённый принтер недоступен" };
+  } else if (printer?.online === false) {
+    issue = { code: "printer_offline", message: "Нет связи с принтером. Проверьте питание и подключение." };
+  } else if (operations.length) {
+    const op = operations.find((o) => o.cycle === "current") || operations[0];
+    issue = { code: "manual_operation_required", message: `${op.label} · блокируют запуск ${operations.length}` };
+  } else if (!id && !result && !problem && matrixRow?.results.length &&
+    matrixRow.results.every((res) => res.verdict === "blocked")) {
+    issue = { message: "Нет совместимого принтера. Раскройте сравнение для проверки причин." };
+  } else if (problem && !issue) {
+    issue = { code: problem.code.toLowerCase(), message: problem.title };
+    if (problem.kind === "confirmable") severity = "warn";
+  } else if (!issue) {
+    severity = "warn";
+    if (task.reason) issue = { message: task.reason };
+    else if (ready?.needsConfirmation) issue = { message: ready.summary };
+    else if (result?.reviews?.length) issue = result.reviews[0];
+    else if (result?.warnings?.length) {
+      severity = "info";
+      issue = result.warnings[0];
+    }
+  }
+  const code = issue?.code || "";
+  const title = severity === "error" ? "Запрет" : severity === "warn" ? "Проверить" : "Предупреждение";
+  const text = issue ? chip(title, severity) + `<span class="mx-reason">${esc(issue.message)}</span>`
+    : `<span class="slice-hint">${esc(ready?.summary || "Готовность проверяется перед запуском")}</span>`;
+  let action = `data-act="launch" data-task="${esc(task.id)}"`;
+  let name = "Проверить запуск";
+  if (code === "monitoring_only" && pin) {
+    return { label, html: `<div class="sch-next">${text}</div>`, changePin: true };
+  } else if (["manual_operation_required", "bed_awaiting_clearance", "bed_not_clear", "maintenance", "operator_intervention_required"].includes(code)) {
+    action = 'data-goto="operations"';
+    name = "Оператор";
+  } else if (["printer_offline", "telemetry_missing", "telemetry_stale", "printer_error", "printer_fault"].includes(code)) {
+    action = 'data-goto="hardware"';
+    name = "Оборудование";
+  } else if (row.fileInfo?.kind === "model" && task.artifactId) {
+    action = `data-goto="slicing" data-artifact-id="${esc(task.artifactId)}" data-printer-id="${esc(target || "")}"`;
+    name = "К слайсингу";
+  }
+  return { label, html: `<div class="sch-next">${text}<button type="button" class="btn btn-sm" ${action}>${name}</button></div>` };
 }
 
 function queueRow(state, row, index) {
-  const t = row.task;
-  const entry = row.entry;
-  const missing = row.fileInfo?.kind === "missing";
-  const tags = [];
-  if (t.priority) tags.push(chip(`приоритет ${t.priority}`, "info"));
-  if (t.pinnedPrinterId) tags.push(chip(`закреплён: ${esc(t.pinnedPrinterId)}`, "info"));
-  if (t.dayNightPreference && t.dayNightPreference !== "any") tags.push(chip(esc(DAYNIGHT[t.dayNightPreference] || t.dayNightPreference), "warn"));
-  if (t.unattendedAllowed) tags.push(chip("без присмотра оператора", "warn"));
-  if (t.deadline) tags.push(chip(`дедлайн ${fmtDate(t.deadline)}`, "info"));
-  if (t.notBefore) tags.push(chip(`не ранее ${fmtDate(t.notBefore)}`, "info"));
-  if (!missing && !tags.length) tags.push(`<span class="slice-hint">без ограничений</span>`);
-
+  const { task: t, entry } = row;
+  const matrixRow = state.matrix.rows?.find((r) => r.taskId === t.id);
+  const { label, html, changePin } = queueStatus(state, row, matrixRow);
+  const expanded = state.comparisons?.has(t.id);
   const targets = state.matrix.printers.filter((p) => p.jobsSupported === true);
   // A removed/monitoring target may still be pinned. A disabled selection is
   // omitted from FormData until the operator explicitly changes or clears it.
@@ -53,41 +127,36 @@ function queueRow(state, row, index) {
     .map((p) => `<option value="${esc(p.id)}"${t.pinnedPrinterId === p.id ? " selected" : ""}>${esc(p.name)}</option>`)
     .join("");
 
-  /* Номер — отдельная колонка строки: заголовок, чипы и форма параметров
-     выстроены по одной левой границе, а не съезжают под номер. Кнопки строки
-     лежат в .row-actions: группой они переезжают на новую строку целиком, а не
-     рассыпаются по краям, когда ширины на всё не хватает (узкий экран). */
   return `
     <li class="slice-item sch-row" data-task="${esc(t.id)}" data-version="${entry.version}">
       <span class="sch-ord">${index + 1}</span>
       <div class="sch-row-main">
         <div class="slice-item-head">
-          <span class="slice-name">${esc(t.title)}</span>
+          <button type="button" class="np-link slice-name" data-act="task" data-task="${esc(t.id)}">${esc(t.title)}</button>
+          ${chip(esc(TASK_STATE[t.state] || t.state), "mute")}
           ${t.material ? chip(esc(t.material), "mute") : ""}
-          <span class="slice-spacer"></span>
-          <div class="row-actions">
-            <button type="button" class="btn btn-sm btn-icon" data-sch-action="up" title="Поднять в очереди" aria-label="Поднять в очереди">${icon("arrowUp")}</button>
-            <button type="button" class="btn btn-sm btn-icon" data-sch-action="down" title="Опустить в очереди" aria-label="Опустить в очереди">${icon("arrowDown")}</button>
-            <button type="button" class="btn btn-sm" data-sch-action="toggle-edit">${icon("pencil")}<span>Параметры</span></button>
-          </div>
+          <span class="sch-pin">${esc(label)}</span>
+          ${t.unattendedAllowed ? chip("Разрешено без присмотра", "warn") : '<span class="slice-hint">Только с оператором</span>'}
         </div>
-        ${missing ? missingFileHtml() : ""}
-        ${tags.length ? `<div class="sch-tags">${tags.join("")}</div>` : ""}
+        ${html}
+        <div class="sch-tools">
+          ${matrixRow && state.matrix.printers.length ? `<button type="button" class="btn btn-sm" data-sch-action="compare" aria-expanded="${!!expanded}">Сравнить принтеры</button>` : ""}
+          <button type="button" class="btn btn-sm" data-sch-action="toggle-edit" aria-expanded="false">${icon("pencil")}<span>${changePin ? "Сменить принтер" : "Параметры"}</span></button>
+          <span class="row-actions">
+            <button type="button" class="btn btn-sm btn-icon" data-sch-action="up" title="Поднять в очереди" aria-label="Поднять в очереди"${index === 0 ? " disabled" : ""}>${icon("arrowUp")}</button>
+            <button type="button" class="btn btn-sm btn-icon" data-sch-action="down" title="Опустить в очереди" aria-label="Опустить в очереди"${index === state.queue.length - 1 ? " disabled" : ""}>${icon("arrowDown")}</button>
+          </span>
+        </div>
+        ${matrixRow ? `<div class="sch-comparison"${expanded ? "" : " hidden"}>${printerCards(matrixRow, state.matrix.printers, state.matrix.operations)}</div>` : ""}
         <form class="sch-edit" data-sch-form="params" data-task-version="${t.version}" data-pin="${esc(t.pinnedPrinterId || "")}" hidden>
           <label>Приоритет<input type="number" name="priority" value="${t.priority}" /></label>
-          <label>Когда можно печатать<select name="dayNightPreference">
+          <label>Время для ночного подбора и автоочереди<select name="dayNightPreference">
             ${["any", "day", "night"].map((v) => `<option value="${v}"${t.dayNightPreference === v ? " selected" : ""}>${DAYNIGHT[v]}</option>`).join("")}
           </select></label>
           <label>Не ранее<input type="datetime-local" name="notBefore" value="${isoToInput(t.notBefore)}" /></label>
-          <label>Дедлайн<input type="datetime-local" name="deadline" value="${isoToInput(t.deadline)}" /></label>
+          <label>Срок<input type="datetime-local" name="deadline" value="${isoToInput(t.deadline)}" /></label>
           <label>Закрепить принтер<select name="pin">${unavailable}<option value="">Не закреплять</option>${printerOpts}</select></label>
-          <!-- Два РАЗНЫХ вопроса, и подписи обязаны это показывать. «Когда
-               можно печатать» — время; «без присмотра» — можно ли выполнять
-               печать в отсутствие оператора. Прежняя подпись «без присмотра
-               (ночь)» склеивала их в один, и оператор, разрешивший ночь,
-               считал, что тем самым разрешил и unattended (или наоборот).
-               Флага «ночь» рядом больше нет вовсе: сервер выводит его из
-               выбора слева, а не хранит вторым полем для ручной синхронизации. -->
+          <span class="slice-hint">«Не ранее» задаёт начало при расчёте плана. На ручной запуск это поле не влияет.</span>
           <label class="sch-check"><input type="checkbox" name="unattended"${t.unattendedAllowed ? " checked" : ""} />
             можно печатать без присутствия оператора
             <span class="slice-hint">(ночной запуск и автоочередь берут только такие задания)</span></label>
@@ -101,21 +170,21 @@ function queueRow(state, row, index) {
 
 export function addTaskHtml() {
   return `
-    <form class="slice-panel slice-form" data-sch-form="add">
-      <div class="slice-panel-head"><b>Добавить задание</b></div>
-      <p class="slice-hint">Форма добавит запись без файла. Название не связывает её с загрузками.
+    <details class="slice-fold" data-fold="add"><summary>Добавить запись без файла</summary>
+    <form class="slice-form" data-sch-form="add">
+      <p class="slice-hint">Запись без файла нельзя напечатать. Название не связывает её с загрузками. Печать с файлом создаст отдельное задание.
         Для печати с файлом откройте <button type="button" class="btn btn-sm" data-goto="newprint">Новую печать</button>.</p>
       <div class="slice-grid">
         <label>Название<input type="text" name="title" required placeholder="Кронштейн v2" /></label>
         <label>Материал<input type="text" name="material" placeholder="PETG" /></label>
         <label>Приоритет<input type="number" name="priority" value="0" /></label>
-        <label>Дедлайн<input type="datetime-local" name="deadline" /></label>
+        <label>Срок<input type="datetime-local" name="deadline" /></label>
       </div>
       <div class="sch-edit-actions">
         <button type="submit" class="btn btn-primary btn-sm">Добавить в очередь</button>
         <span class="slice-hint">Задание встанет в конец очереди — порядок правится стрелками.</span>
       </div>
-    </form>`;
+    </form></details>`;
 }
 
 /* ── Матрица совместимости ─────────────────────────────────────
@@ -139,9 +208,9 @@ function cellReasons(res) {
   };
 }
 
-function matrixCell(r, p) {
+function matrixCell(r, p, expanded) {
   const res = r.results.find((x) => x.printerId === p.id);
-  if (!res) return `<td class="mx-td"><span class="mx-none">—</span></td>`;
+  if (!res) return `<td class="mx-td" data-printer="${esc(p.name)}"><span class="mx-none">—</span></td>`;
   const v = VERDICT[res.verdict] || { label: res.verdict, cls: "info" };
   const reasons = cellReasons(res);
   const all = [...reasons.blockers, ...reasons.reviews, ...reasons.warnings];
@@ -149,16 +218,16 @@ function matrixCell(r, p) {
   const verdictChip = chip(esc(v.label) + eta, v.cls);
 
   if (!all.length) {
-    return `<td class="mx-td">${verdictChip}</td>`;
+    return `<td class="mx-td" data-printer="${esc(p.name)}">${verdictChip}</td>`;
   }
 
   // Ячейка с причиной — кнопка: до неё доходит Tab, срабатывает Enter/Space,
   // а на тач-устройстве это единственный способ добраться до подробностей.
   const count = all.length > 1 ? `<span class="mx-more">ещё ${all.length - 1}</span>` : "";
   return `
-    <td class="mx-td">
+    <td class="mx-td" data-printer="${esc(p.name)}">
       <button type="button" class="mx-cell" data-sch-action="cell" data-task="${esc(r.taskId || r.title)}"
-        title="${esc(all.join(" · "))}" aria-expanded="false">
+        title="${esc(all.join(" · "))}" aria-expanded="${expanded}">
         ${verdictChip}
         <span class="mx-reason">${esc(all[0])}</span>
         ${count}
@@ -175,24 +244,66 @@ function reasonGroup(label, list, cls) {
     </div>`;
 }
 
-function matrixDetail(r, printers, colspan, expanded) {
+const BED_STATE = {
+  CLEAR: "свободен", AWAITING_CLEARANCE: "ждал снятия детали", RUNNING: "шёл цикл печати",
+  RESERVED: "зарезервирован", UNKNOWN: "неизвестно"
+};
+
+export function lastBedAge(p) {
+  if (p.online !== false || !p.lastCycle) return "";
+  const age = Math.floor((Date.now() - Date.parse(p.lastCycle.updatedAt)) / 60000);
+  return !Number.isFinite(age) || age < 0 ? "давность неизвестна" :
+    age < 1 ? "менее минуты назад" : age < 60 ? `${age} мин назад` :
+    age < 1440 ? `${Math.floor(age / 60)} ч назад` : `${Math.floor(age / 1440)} дн. назад`;
+}
+
+function lastBed(p) {
+  if (p.online !== false) return "";
+  const bed = p.lastCycle;
+  return `<div class="slice-warn">Нет связи</div><div class="slice-hint">${bed
+    ? `Последняя запись о столе · ${esc(BED_STATE[bed.state] || bed.state)} · ${fmtDate(bed.updatedAt)} (${lastBedAge(p)})`
+    : "Нет записи о состоянии стола"}</div>`;
+}
+
+function volumeHtml(p, res) {
+  const size = (v) => [v.x, v.y, v.z].map((n) => Number(n).toLocaleString("ru-RU")).join(" × ") + " мм";
+  const source = { manual: "Введено вручную", catalog: "Каталог",
+    printer: p.protocol === "moonraker" ? "Пределы осей · Moonraker position_max" : "Данные принтера" };
+  const values = [
+    p.buildVolume && `${source[p.buildVolumeSource] || "Область принтера"} · ${size(p.buildVolume)}`,
+    res.profileVolume && `${res.volumeFromSlice ? "Профиль слайса" : "Утверждённый профиль"} · ${size(res.profileVolume)}`
+  ].filter(Boolean);
+  return values.length ? `<p class="slice-hint">${values.join("<br>")}</p>` : "";
+}
+
+function printerCards(r, printers, operations = []) {
   const cards = printers.map((p) => {
     const res = r.results.find((x) => x.printerId === p.id);
     if (!res) return "";
     const v = VERDICT[res.verdict] || { label: res.verdict, cls: "info" };
-    const reasons = cellReasons(res);
+    // The missing-file notice is shared by the whole job.
+    const reasons = cellReasons({ ...res, blockers: res.blockers?.filter((b) => b.code !== "no_file") });
+    const holds = operations.filter((op) => op.blocking && op.printerId === p.id);
     const groups = [
       reasonGroup("Блокеры", reasons.blockers, "error"),
-      reasonGroup("Замечания", reasons.reviews, "warn"),
+      reasonGroup("Замечания · проверить", reasons.reviews, "warn"),
       reasonGroup("Предупреждения", reasons.warnings, "hint")
     ].join("");
     return `
       <div class="mx-card mx-card-${esc(v.cls)}">
-        <div class="mx-card-head"><b>${esc(p.name)}</b>${chip(esc(v.label), v.cls)}</div>
-        ${groups || `<p class="slice-hint">Препятствий нет — можно печатать.</p>`}
+        <div class="mx-card-head"><b>${esc(p.name)}</b>${chip(esc(v.label), v.cls)}
+          ${res.eta?.seconds != null ? fmtDuration(res.eta.seconds) : ""}</div>
+        ${p.jobsSupported === false ? chip("Только наблюдение", "mute") : ""}
+        ${lastBed(p)}
+        ${holds.length ? `<button class="np-link" data-goto="operations">Оператор · блокируют запуск ${holds.length}</button>` : ""}
+        ${groups}
+        ${volumeHtml(p, res)}
       </div>`;
   }).join("");
+  return `<div class="mx-cards">${cards}</div>`;
+}
 
+function matrixDetail(r, printers, colspan, expanded, operations) {
   return `
     <tr class="mx-detail" data-detail="${esc(r.taskId || r.title)}"${expanded ? "" : " hidden"}>
       <td colspan="${colspan}">
@@ -201,7 +312,7 @@ function matrixDetail(r, printers, colspan, expanded) {
           <span class="slice-hint">почему на каждом принтере</span>
         </div>
         ${r.results.some((res) => res.blockers?.some((b) => b.code === "no_file")) ? missingFileHtml({ showReason: false }) : ""}
-        <div class="mx-cards">${cards}</div>
+        ${printerCards(r, printers, operations)}
       </td>
     </tr>`;
 }
@@ -219,9 +330,9 @@ export function compatibilityHtml(state) {
   const head = `<tr><th scope="col">Задание</th>${printers.map((p) => `<th scope="col">${esc(p.name)}</th>`).join("")}</tr>`;
   const body = rows.map((r) => {
     const key = r.taskId || r.title;
-    const cells = printers.map((p) => matrixCell(r, p)).join("");
+    const cells = printers.map((p) => matrixCell(r, p, expanded.has(key))).join("");
     return `<tr data-mx-row="${esc(key)}"><th scope="row" class="sch-cell-task">${esc(r.title)}</th>${cells}</tr>
-            ${matrixDetail(r, printers, colspan, expanded.has(key))}`;
+            ${matrixDetail(r, printers, colspan, expanded.has(key), state.matrix.operations)}`;
   }).join("");
 
   return panel("Матрица совместимости",
@@ -229,14 +340,41 @@ export function compatibilityHtml(state) {
     `<span class="slice-hint">неизвестное критичное значение → «проверить», не «совместимо»</span>`);
 }
 
-/* ── План = РЕКОМЕНДАЦИЯ ────────────────────────────────────────
-   Раздел честно разделяет пять разных вещей, которые легко спутать:
-     1) рекомендация      — что советует планировщик (черновик);
-     2) подтверждённый план — что оператор утвердил (ACTIVE);
-     3) подготовленный файл — байты доехали до принтера;
-     4) DispatchEligibility — разрешение «можно стартовать сейчас»;
-     5) фактический запуск  — печать реально идёт.
-   Ни одна кнопка здесь не делает 3–5: это только 1 и 2. */
+const CYCLES = {
+  current: "Текущий цикл", previous: "Прошлые циклы", none: "Без привязки к циклу", unknown: "Цикл не установлен"
+};
+
+function groupBy(rows, key) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = key(row);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row);
+  }
+  return groups;
+}
+
+export function operationsHtml(state) {
+  const ops = state.matrix.operations || [];
+  if (!ops.length) return "";
+  const blocking = (rows) => rows.filter((op) => op.blocking).length;
+  const groups = groupBy(ops, (op) => JSON.stringify([op.printerId, op.type]));
+  const rows = Array.from(groups, ([key, group]) => {
+    const first = group[0];
+    const cycles = Object.entries(CYCLES).map(([cycle, label]) => {
+      const items = group.filter((op) => op.cycle === cycle);
+      if (!items.length) return "";
+      const details = items.map((op) => `<li>${fmtDate(op.createdAt)} · ${esc(op.id)} · ${esc(op.bedCycleId || "—")}
+        · ${esc(op.state)} · ${op.blocking ? "блокирует" : "не блокирует"} · ${esc(op.reason || "причина не записана")}</li>`).join("");
+      return `<details class="slice-details" data-fold="ops-${esc(key)}-${cycle}">
+        <summary>${label} · ${items.length} · блокируют ${blocking(items)}</summary>
+        <ul class="sch-history">${details}</ul></details>`;
+    }).join("");
+    return `<div class="slice-item"><b>${esc(printerName(state, first.printerId))} · ${esc(first.label)}</b>${cycles}</div>`;
+  }).join("");
+  return panel(`Открытые операции · ${ops.length} · блокируют ${blocking(ops)}`,
+    `<div class="mx-cards">${rows}</div>`, '<button class="btn btn-sm" data-goto="operations">Оператор</button>');
+}
 
 const RELEASE_LABEL = {
   FREE: "свободен",
@@ -244,7 +382,8 @@ const RELEASE_LABEL = {
   MACHINE_BUSY_UNKNOWN: "занят, остаток времени неизвестен",
   AWAITING_OPERATOR: "ждёт оператора",
   OPERATION_IN_PROGRESS: "идёт ручная операция",
-  RELEASE_UNKNOWN_SCHEDULE: "срок неизвестен: нет расписания оператора",
+  RELEASE_UNKNOWN_SCHEDULE: "срок ручных операций неизвестен",
+  RELEASE_BLOCKED_FAILED_OPERATION: "операция не выполнена",
   RELEASE_UNKNOWN_DURATION: "срок неизвестен: нет длительности операции",
   FROZEN_ASSIGNMENT: "занят замороженным назначением",
   AWAITING_PART_REMOVAL: "ждёт снятия детали и подготовки стола"
@@ -272,14 +411,16 @@ export function planHtml(state) {
   const plan = state.plan;
   const active = state.plans?.find((p) => p.state === "ACTIVE");
   const draft = plan?.plan.state === "DRAFT";
-  const canConfirm = draft && plan.canConfirm && plan.staleness?.stale === false && Number.isInteger(plan.plan.version);
-  const controls = `
+  const canConfirm = draft && !state.error && plan.canConfirm && plan.staleness?.stale === false && Number.isInteger(plan.plan.version);
+  const controls = state.activeOnly ? "" : `
     <button type="button" class="btn btn-primary btn-sm" data-sch-action="recompute-all">${icon("refresh")}<span>Пересчитать рекомендации</span></button>
     ${canConfirm
       ? `<button type="button" class="btn btn-ok btn-sm" data-sch-action="confirm" data-id="${esc(plan.plan.id)}" data-version="${plan.plan.version}">${icon("check")}<span>Подтвердить план вручную</span></button>`
       : ""}`;
 
-  const summary = plan?.plan.state === "ACTIVE" ? "" : panel("Действующий план", active
+  const summary = plan?.plan.state === "ACTIVE" ? "" : state.activePlan?.plan?.state === "ACTIVE"
+    ? planHtml({ ...state, plan: state.activePlan, activeOnly: true })
+    : panel("Действующий план", active
     ? `<div class="sch-plan-status">${chip(`ревизия ${active.revision}`, "ok")}
         <span>подтверждён ${fmtDate(active.confirmedAt || active.createdAt)}</span>
         ${active.metadata?.staleReason ? `<span class="slice-warn">${esc(active.metadata.staleReason)}</span>` : ""}
@@ -288,7 +429,7 @@ export function planHtml(state) {
 
   if (!plan) {
     return summary + panel("Рекомендации планировщика",
-      `<div class="slice-empty">Рекомендаций ещё нет, Владыка. Повелите пересчитать — и я выстрою их из текущей очереди.</div>`,
+      `<div class="slice-empty">Рекомендаций пока нет. Рассчитайте план, если хотите распределить очередь по принтерам.</div>`,
       controls);
   }
 
@@ -301,12 +442,14 @@ export function planHtml(state) {
   const confirmed = p.confirmedAt ? `<span class="slice-hint">подтверждён ${fmtDate(p.confirmedAt)}</span>` : "";
   const stale = plan.staleness && plan.staleness.stale
     ? `<div class="slice-warn sch-stale-plan">${icon("warn")}План устарел. ${esc(plan.staleness.reason || "Исходные данные изменились")}. Пересчитайте рекомендации.</div>`
+    : draft && (state.error || !plan.staleness || !Number.isInteger(plan.plan.version))
+      ? '<div class="slice-warn sch-stale-plan">Актуальность предложения не подтверждена. Дождитесь обновления.</div>'
     : draft && !canConfirm
       ? `<div class="slice-warn sch-stale-plan">Нет назначений и допустимых переносов. Пересчитайте рекомендации.</div>`
       : "";
   const generated = `<span class="slice-hint">рассчитан ${fmtDate(plan.generatedAt || p.createdAt)}</span>`;
   const frozenUntil = plan.frozenUntil
-    ? `<span class="slice-hint">заморожено до ${fmtTime(plan.frozenUntil)}</span>`
+    ? `<span class="slice-hint">заморожено до ${fmtDate(plan.frozenUntil)}</span>`
     : "";
 
   const explanations = new Map();
@@ -314,18 +457,29 @@ export function planHtml(state) {
     explanations.set(a.assignment.taskId, a);
   }
 
-  const lanes = (plan.timeline || []).map((lane) => timelineLane(lane, explanations)).join("");
-  const cards = (plan.assignments || []).map(assignmentCard).join("");
-
+  const lanes = (plan.timeline || []).map((lane) => timelineLane(lane, explanations, p.id)).join("");
+  const frozen = new Set((plan.frozen || []).map((a) => a.assignment.taskId));
+  const assignments = Array.from(explanations.values(), (a) => {
+    const locked = frozen.has(a.assignment.taskId) || a.explanation?.frozen;
+    return `<li>${esc(a.task?.title || a.assignment.taskId)} → ${esc(printerName(state, a.assignment.printerId))}
+      ${locked ? chip("заморожено", "info") : ""}</li>`;
+  }).join("");
+  const cards = Array.from(explanations.values(), (a) => assignmentCard(a, p)).join("");
+  const codes = (plan.unplaced || []).map((u) => `<li>${esc(u.title)} · <code>${esc(u.code || "UNKNOWN")}</code></li>`).join("");
   return summary + panel(draft ? "Предложение планировщика" : "Действующий план",
     `<div class="sch-plan-status">${stateChip}${confirmed}${generated}${frozenUntil}</div>
-     ${draft ? `<p class="slice-hint">Назначений в предложении — ${plan.assignments.length}. Заморожено — ${plan.frozen.length}.
-       ${active ? "Подтверждение заменит действующий план. " : ""}Печать не запустится. Для ручного запуска план не требуется.</p>` : ""}
      ${stale}
-     ${legendHtml()}
-     <div class="sch-lanes">${lanes || `<div class="slice-empty">В конфигурации фермы нет принтеров — линии строить не из чего.</div>`}</div>
-     ${cards ? `<div class="sch-cards">${cards}</div>` : ""}
-     ${unplacedHtml(plan.unplaced)}`,
+     ${unplacedHtml(plan.unplaced)}
+     <div class="sch-plan-status slice-hint">Назначений · ${explanations.size} · Заморожено · ${frozen.size}</div>
+     ${assignments ? `<ul class="sch-placements">${assignments}</ul>` : ""}
+     ${draft ? `<p class="slice-hint">${active ? "Подтверждение заменит действующий план. " : ""}Подтверждение плана не запускает печать.</p>` : ""}
+     <details class="slice-fold" data-fold="timeline-${esc(p.id)}">
+       <summary>Шкала времени, оценки и детали расчёта</summary>
+       ${legendHtml()}
+       <div class="sch-lanes">${lanes || '<div class="slice-empty">Нет данных о принтерах в расчёте.</div>'}</div>
+       ${cards ? `<div class="sch-cards">${cards}</div>` : ""}
+       ${codes ? `<ul>${codes}</ul>` : ""}
+     </details>`,
     controls);
 }
 
@@ -345,20 +499,36 @@ function legendHtml() {
   </div>`;
 }
 
-function timelineLane(lane, explanations) {
+function timelineLane(lane, explanations, planId) {
   const release = lane.releaseAtMs != null
     ? chip(`свободен с ${fmtTime(lane.releaseAtMs)}`, lane.waitingForOperator ? "warn" : "ok")
     : chip("время освобождения неизвестно", "error");
   /* Код освобождения — пояснение к чипу времени слева, а не отдельный повод
      для золота: цвет на линии несёт первый чип. */
   const code = chip(esc(RELEASE_LABEL[lane.releaseCode] || lane.releaseCode || "—"), "mute");
-  const segments = (lane.segments || []).map((s) => segmentHtml(s, explanations)).join("") ||
-    `<span class="slice-empty">ничего не запланировано</span>`;
+  const all = lane.segments || [];
+  const unknown = all.filter((s) => s.kind === "unknown" && s.operationId);
+  const groups = groupBy(unknown, (s) => s.operationType || "unknown");
+  const segments = all.map((s) => {
+    const group = s.kind === "unknown" && s.operationId && groups.get(s.operationType || "unknown");
+    if (!group) return segmentHtml(s, explanations);
+    if (s !== group[0]) return "";
+    const records = group.map((op) => `<li>${esc(op.operationId)} · ${op.operationCreatedAtMs != null
+      ? fmtDate(op.operationCreatedAtMs) : "дата операции неизвестна"}</li>`).join("");
+    return `<details class="sch-seg sch-seg-unknown" data-fold="history-${esc(planId)}-${esc(lane.printerId)}-${esc(s.operationType)}">
+      <summary>${esc(s.label)} · ${group.length} в расчёте · конец неизвестен</summary>
+      <ul class="sch-history">${records}</ul></details>`;
+  }).join("") || '<span class="slice-empty">ничего не запланировано</span>';
+  const legacy = unknown.length > 0 && !unknown.some((s) => s.unknownCause);
+  const cause = legacy && lane.releaseCode === "RELEASE_UNKNOWN_SCHEDULE"
+    ? "Первичная причина неизвестна. В снимке плана не указано, какая операция задержала остальные."
+    : lane.releaseReason;
   return `
     <div class="sch-lane">
       <div class="sch-lane-head">${esc(lane.name || lane.printerId)}</div>
       <div class="sch-lane-meta">${release}${code}</div>
-      <div class="sch-lane-reason slice-hint">${esc(lane.releaseReason || "")}</div>
+      <div class="sch-lane-reason slice-hint">${esc(cause || "")}</div>
+      ${unknown.length ? '<button type="button" class="btn btn-sm" data-goto="operations">Оператор</button>' : ""}
       <div class="sch-lane-body">${segments}</div>
     </div>`;
 }
@@ -382,7 +552,7 @@ function segmentHtml(seg, explanations) {
     </div>`;
 }
 
-function assignmentCard(view) {
+function assignmentCard(view, plan) {
   const ex = view.explanation || {};
   const task = view.task || {};
   const binding = view.assignment?.binding || {};
@@ -407,7 +577,7 @@ function assignmentCard(view) {
         .join("; ")}</div>`
     : "";
   const score = Array.isArray(ex.scoreBreakdown) && ex.scoreBreakdown.length
-    ? `<details class="slice-details"><summary>почему этот принтер (score ${ex.score ?? 0})</summary>
+    ? `<details class="slice-details" data-fold="score-${esc(plan.id)}-${esc(view.assignment.taskId)}"><summary>почему этот принтер (баллы ${ex.score ?? 0})</summary>
         <ul class="slice-findings">${ex.scoreBreakdown.map((c) => `<li>${esc(c.label)}: ${c.value > 0 ? "+" : ""}${c.value}</li>`).join("")}</ul>
        </details>`
     : "";
@@ -426,7 +596,7 @@ function assignmentCard(view) {
         <span class="slice-name">${esc(task.title || view.assignment.taskId)}</span>
         ${chip(esc(ex.printerId || view.assignment.printerId), "mute")}
         ${window ? `<span class="slice-tag">${window}</span>` : ""}
-        ${ex.frozen ? chip("заморожено", "info") : chip("рекомендация", "plan")}
+        ${ex.frozen ? chip("заморожено", "info") : plan.state === "ACTIVE" ? chip("подтверждено", "ok") : chip("рекомендация", "plan")}
       </div>
       <div class="sch-assign-meta">${esc(eta)} · ${esc(bed)}</div>
       <div class="slice-hint">${esc(ex.reason || "")}</div>
@@ -438,9 +608,9 @@ function assignmentCard(view) {
 function unplacedHtml(unplaced) {
   if (!Array.isArray(unplaced) || !unplaced.length) return "";
   return `<div class="sch-unplaced"><p class="panel-sub">Не поставлены в план</p><ul class="slice-findings">
-      ${unplaced.map((u) => `<li class="slice-warn">${icon("warn")}${esc(u.title)} — <code>${esc(u.code || "UNKNOWN")}</code> ${esc(UNPLACED_LABEL[u.code] || "")}: ${esc(u.reason)}${
+      ${unplaced.map((u) => `<li class="slice-warn">${icon("warn")}<span>${esc(u.title)} — ${esc(UNPLACED_LABEL[u.code] || "")}. ${esc(u.reason)}${
         u.hint ? ` <span class="slice-hint">(${esc(u.hint.note)}: ${esc(u.hint.printerId)} ${fmtTime(u.hint.startMs)}–${fmtTime(u.hint.endMs)})</span>` : ""
-      }</li>`).join("")}
+      }</span></li>`).join("")}
      </ul></div>`;
 }
 
@@ -453,23 +623,31 @@ function etaConfidenceLabel(confidence) {
 export function nightHtml(state) {
   const n = state.night;
   if (!n) return "";
-  const buffer = `<span class="slice-hint">окно ${esc(n.window)} · буфер +${Math.round((n.safetyBufferRatio || 0) * 100)}% (предварительно, без исторического P90)</span>`;
-  const candidates = (n.candidates || []).length
-    ? `<ul class="slice-list">${n.candidates.map((c) => `
-        <li class="slice-item">
-          <div class="slice-item-head">
-            <span class="slice-name">${esc(c.title)}</span>
-            ${chip(`принтер ${esc(c.printerId)}`, "ok")}
-            ${c.bufferedEtaSeconds != null ? chip(`≈ ${fmtDuration(c.bufferedEtaSeconds)}${c.preliminary ? " предв." : ""}`, "info") : ""}
-          </div>
-        </li>`).join("")}</ul>`
-    : `<div class="slice-empty">Достойных ночи кандидатов нет, Владыка. Я требую от них: готовый слайс, утверждённый набор, известную ETA, достаток материала, свежую телеметрию, чистый стол и дозволение печатать без присмотра.</div>`;
-  const rejected = (n.rejected || []).length
-    ? `<details class="slice-details"><summary>Отклонённые кандидаты (${n.rejected.length})</summary>
-        <ul class="slice-findings">${n.rejected.map((r) => `<li class="slice-warn">${icon("warn")}${esc(r.title)} → ${esc(r.printerId)}: ${esc((r.reasons || []).join("; "))}</li>`).join("")}</ul>
-       </details>`
-    : "";
-  return panel("Ночные кандидаты", `${candidates}${rejected}`, buffer);
+  const chosen = new Map((n.candidates || []).map((c) => [c.taskId, c]));
+  const others = groupBy(n.rejected || [], (r) => r.taskId);
+  const ids = new Set([...chosen.keys(), ...others.keys()]);
+  const rows = Array.from(ids, (id) => {
+    const pick = chosen.get(id);
+    const alternatives = others.get(id) || [];
+    const title = pick?.title || alternatives[0]?.title || id;
+    const reasons = alternatives.map((alt) => `<li><b>${esc(printerName(state, alt.printerId))}</b> · ${esc(alt.reasons.join(" · "))}</li>`).join("");
+    const status = pick
+      ? `${esc(printerName(state, pick.printerId))} · ≈ ${fmtDuration(pick.bufferedEtaSeconds)} с запасом · ${pick.canStartNow ? "можно запустить сейчас" : "сейчас запуск не подтверждён"}`
+      : "не подобран принтер";
+    return `<details class="slice-details" data-fold="night-${esc(id)}">
+      <summary><b>${esc(title)}</b> · ${status}</summary>
+      ${pick?.startBlockers?.length ? reasonGroup("Мешает запуску сейчас", pick.startBlockers, "error") : ""}
+      ${reasons ? `<div class="slice-hint">Другие варианты и причины отказа</div><ul class="sch-placements">${reasons}</ul>` : ""}
+    </details>`;
+  }).join("");
+  return `<details class="slice-fold" data-fold="night">
+    <summary>Ночной подбор · кандидатов ${chosen.size} из ${ids.size}</summary>
+    <p class="slice-hint">Предварительный прогноз · окно ${esc(n.window)} · запас ${Math.round((n.safetyBufferRatio || 0) * 100)}%.
+      Внутри окна учитывается оставшееся время, вне окна — полное следующее окно.
+      Для подбора дополнительно нужен подтверждённый остаток материала на всё время с запасом.
+      Просмотр ничего не резервирует и не запускает.</p>
+    ${rows}
+  </details>`;
 }
 
 /* ── Мелочи ─────────────────────────────────────────────────── */

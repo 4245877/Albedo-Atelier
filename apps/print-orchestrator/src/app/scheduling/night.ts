@@ -1,16 +1,16 @@
 import { ValidationError } from "../../core/errors";
 import { ID_PREFIX, newId } from "../../domain/print/ids";
-import type { MaterialOverride, PrintTask } from "../../domain/print/types";
-import { applySafetyBuffer, resolveEta } from "../../domain/scheduling/eta";
+import type { MaterialOverride } from "../../domain/print/types";
+import { buildNightGateInfo } from "../readModels/buildNightGateInfo";
+import type { EligibilityQueries } from "./eligibility";
 import {
   evaluateNightGate,
   selectNightSlots,
-  type NightEvaluation,
-  type NightGateInput
+  type NightEvaluation
 } from "../../domain/scheduling/night";
 import type { SchedulerContext } from "./context";
 import type { EvidenceResolver } from "./evidence";
-import type { NightCandidatesReport, SchedulerPrinterRef } from "./types";
+import type { NightCandidatesReport } from "./types";
 
 /** Default validity of a material override when the operator gives no window (a night's worth). */
 const DEFAULT_OVERRIDE_VALID_HOURS = 16;
@@ -25,42 +25,60 @@ const DEFAULT_OVERRIDE_VALID_HOURS = 16;
 export class NightQueries {
   constructor(
     private readonly ctx: SchedulerContext,
-    private readonly evidence: EvidenceResolver
+    private readonly evidence: EvidenceResolver,
+    private readonly eligibility: EligibilityQueries
   ) {}
 
   /** Evaluates the night (unattended) gate for every schedulable task, one slot per printer. */
   nightCandidates(): NightCandidatesReport {
     const printers = this.ctx.listPrinters();
     const tasks = this.evidence.schedulableTasks();
-    const titleOf = new Map(tasks.map((t) => [t.id, t.title] as const));
-
-    // Every open task × printer is evaluated; the gate itself enforces the
-    // unattended permission and the rest of the criteria, so nothing is pre-filtered.
-    const gateInputs: NightGateInput[] = [];
-    for (const task of tasks) {
-      for (const printer of printers) {
-        gateInputs.push(this.nightGateFor(task, printer));
+    const evaluations: NightEvaluation[] = [];
+    for (const printer of printers) {
+      // Read the same spool assertion once per printer and report. Its coverage
+      // still has to be compared with each job's own buffered duration.
+      const override = tasks.length && printer.materialRemainingSufficient === null
+        ? this.activeMaterialOverride(printer.id) : null;
+      for (const task of tasks) {
+        const preflight = this.eligibility.evaluateFor(task, printer, { mode: "night", stage: "preflight" });
+        const seconds = preflight.nightWindowFit ? preflight.nightWindowFit.bufferedEtaMinutes * 60 : null;
+        const input = {
+          taskId: task.id, printerId: printer.id, priority: task.priority, preflight,
+          materialSufficient: printer.materialRemainingSufficient ?? this.overrideCovers(override, seconds)
+        };
+        evaluations.push(evaluateNightGate(input, this.ctx.config.nightWindow));
       }
     }
-    const evaluations = gateInputs.map((g) => evaluateNightGate(g, {
-      safetyBufferRatio: this.ctx.config.nightSafetyBufferRatio
+    const { chosen, rejected } = selectNightSlots(evaluations);
+    const titleOf = new Map(tasks.map((t) => [t.id, t.title]));
+    const refusals = evaluations.filter((e) => !e.eligible).map((e) => ({
+      taskId: e.taskId, title: titleOf.get(e.taskId)!, printerId: e.printerId, reasons: e.blockers
     }));
-    const { chosen, rejected } = selectNightSlots(gateInputs, evaluations);
-
-    const chosenKeys = new Set(chosen.map((c) => `${c.taskId}:${c.printerId}`));
-    const rejectedBySlot = new Map(rejected.map((r) => [`${r.taskId}:${r.printerId}`, r.reason] as const));
-
+    for (const r of rejected) refusals.push({
+      taskId: r.taskId, title: titleOf.get(r.taskId)!, printerId: r.printerId, reasons: [r.reason]
+    });
+    if (!printers.length) {
+      for (const task of tasks) refusals.push({
+        taskId: task.id, title: task.title, printerId: "", reasons: ["Нет доступных принтеров"]
+      });
+    }
     return {
       window: this.ctx.config.nightWindow,
       safetyBufferRatio: this.ctx.config.nightSafetyBufferRatio,
-      candidates: chosen.map((c) => ({
-        taskId: c.taskId,
-        title: titleOf.get(c.taskId) ?? c.taskId,
-        printerId: c.printerId,
-        bufferedEtaSeconds: c.bufferedEtaSeconds,
-        preliminary: c.preliminary
-      })),
-      rejected: this.collectNightRejections(evaluations, chosenKeys, rejectedBySlot, titleOf)
+      candidates: chosen.map((c) => {
+        const gate = buildNightGateInfo({
+          store: this.ctx.store,
+          resolvePrinter: (ref) => {
+            const key = ref.trim().toLowerCase();
+            return printers.find((p) => p.id.toLowerCase() === key || p.name.toLowerCase() === key);
+          },
+          evaluateEligibility: (request) => this.eligibility.evaluate(request)
+        }, c.taskId, c.printerId);
+        const startBlockers = gate?.blockers ?? ["Задание недоступно"];
+        return { taskId: c.taskId, title: titleOf.get(c.taskId)!, printerId: c.printerId, bufferedEtaSeconds: c.bufferedEtaSeconds,
+          preliminary: c.preliminary, canStartNow: startBlockers.length === 0, startBlockers };
+      }),
+      rejected: refusals
     };
   }
 
@@ -130,48 +148,11 @@ export class NightQueries {
 
   // ── Internals ─────────────────────────────────────────────────────────────────
 
-  private nightGateFor(task: PrintTask, printer: SchedulerPrinterRef): NightGateInput {
-    const { evidence, needsSlicing, gcodeReady } = this.evidence.resolveEvidence(task, printer);
-    const staleMs = this.ctx.compatibilityConfig.telemetryStaleMs;
-    const telemetryFresh =
-      evidence.telemetryAgeMs !== null && evidence.telemetryAgeMs <= staleMs;
-    // Resolve the ETA through the same canonical resolver the compatibility matrix
-    // uses, so a non-positive slice/gcode duration (bad data) is treated as *unknown*
-    // here too — never a "known" night ETA that would fail the gate silently or, via
-    // the safety buffer, surface a negative duration.
-    const etaSeconds = resolveEta({ sliceEtaS: evidence.sliceEtaS, gcodeEtaS: evidence.gcodeEtaS }).seconds;
-    const bufferedEtaSeconds =
-      etaSeconds !== null ? applySafetyBuffer(etaSeconds, this.ctx.config.nightSafetyBufferRatio) : null;
-    return {
-      taskId: task.id,
-      printerId: printer.id,
-      priority: task.priority,
-      needsSlicing,
-      readySliceVariant: evidence.readySliceVariant,
-      profileSetApproved: evidence.profileSetApproved === true,
-      gcodeReady,
-      etaSeconds,
-      // Compare the buffered ETA against the operator's material-coverage override.
-      materialSufficient: this.resolveMaterialSufficient(printer, bufferedEtaSeconds),
-      telemetryFresh,
-      bedCycle: evidence.bedCycle,
-      maintenanceBlockers: evidence.maintenanceBlockers,
-      unattendedAllowed: task.unattendedAllowed
-    };
-  }
-
-  /**
-   * Whether the printer's loaded filament covers a print of `bufferedEtaSeconds`.
-   * A live telemetry hint (rare today) wins; otherwise the operator's material
-   * override decides, and with neither the answer is honestly `null` (unknown),
-   * which fails the night gate rather than assuming enough.
-   */
-  private resolveMaterialSufficient(
-    printer: SchedulerPrinterRef,
+  /** Additional forecast filter. Neither this assertion nor the ETA reserves stock. */
+  private overrideCovers(
+    override: MaterialOverride | null,
     bufferedEtaSeconds: number | null
   ): boolean | null {
-    if (printer.materialRemainingSufficient !== null) return printer.materialRemainingSufficient;
-    const override = this.activeMaterialOverride(printer.id);
     if (!override) return null;
     if (!override.sufficient) return false;
     if (override.coverageHours === null) return true; // a blanket "enough" assertion
@@ -188,32 +169,6 @@ export class NightQueries {
       if (!Number.isFinite(expMs) || expMs > nowMs) return override;
     }
     return null;
-  }
-
-  private collectNightRejections(
-    evaluations: NightEvaluation[],
-    chosenKeys: Set<string>,
-    rejectedBySlot: Map<string, string>,
-    titleOf: Map<string, string>
-  ): NightCandidatesReport["rejected"] {
-    const out: NightCandidatesReport["rejected"] = [];
-    const seen = new Set<string>();
-    for (const e of evaluations) {
-      const key = `${e.taskId}:${e.printerId}`;
-      if (chosenKeys.has(key) || seen.has(key)) continue;
-      seen.add(key);
-      const reasons = e.eligible ? [] : e.blockers;
-      const slotReason = rejectedBySlot.get(key);
-      const allReasons = slotReason ? [slotReason, ...reasons] : reasons;
-      if (allReasons.length === 0) continue;
-      out.push({
-        taskId: e.taskId,
-        title: titleOf.get(e.taskId) ?? e.taskId,
-        printerId: e.printerId,
-        reasons: allReasons
-      });
-    }
-    return out;
   }
 }
 

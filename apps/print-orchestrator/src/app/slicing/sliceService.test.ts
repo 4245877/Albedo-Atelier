@@ -959,9 +959,9 @@ test("a stale confirmation does not scale the slice — it reverts to raw, like 
 // an operator chooses one, and that plate — and only that plate — is sliced.
 
 /** A 3MF holding `plates` plates, each with its own distinctly-sized object. */
-function multiPlate3mf(plates = 2, options: { emptyLast?: boolean; emptyFirst?: boolean } = {}): Buffer {
+function multiPlate3mf(plates = 2, options: { emptyLast?: boolean; emptyFirst?: boolean; unit?: string } = {}): Buffer {
   const xml = make3mfModel({
-    unit: "millimeter",
+    unit: options.unit ?? "millimeter",
     objects: Array.from({ length: plates }, (_, i) => ({
       id: String(i + 1),
       vertices: boxVertices(10 * (i + 1), 10 * (i + 1), 10 * (i + 1), [500 * i, 0, 0])
@@ -1062,6 +1062,48 @@ test("the same project sliced for two plates does not reuse one plate's cache en
     "two plates are two different prints"
   );
   assert.equal(runner.sliceCount, 2, "the second plate is actually sliced, not served from cache");
+});
+
+test("3MF cache follows 1 → 2 → 1 and the confirmed scale, declining legacy hits without plate evidence", async () => {
+  // An unrecognised unit allows an operator scale on the very same source bytes.
+  const artifactId = await ingested("two.3mf", multiPlate3mf(2, { unit: "unknown" }));
+  const profileSetId = await approvedSet();
+  async function prepare(plateIndex: number, factor: number) {
+    artifacts.selectPlate(artifactId, { plateIndex });
+    confirmScale(artifactId, "mm", factor);
+    const side = 10 * plateIndex;
+    runner.sourceBox = { x: side, y: side, z: side };
+    const variant = await slice.createSlice({ artifactId, profileSetId });
+    await slice.whenIdle();
+    const result = slice.getVariant(variant.id);
+    assert.equal(result.state, "ready", JSON.stringify(result.blockers));
+    assert.equal(result.metadata.plateIndex, plateIndex);
+    assert.equal(result.metadata.plateSliceIndex, plateIndex);
+    assert.equal((result.metadata.scale as { factor: number }).factor, factor);
+    if (!result.metadata.cacheHitFrom) {
+      assert.equal(runner.lastRequest?.plateIndex, plateIndex);
+      assert.equal(runner.lastScaleFactor, factor);
+    }
+    return result;
+  }
+  const first = await prepare(1, 1);
+  const second = await prepare(2, 1);
+  const back = await prepare(1, 1);
+  assert.notEqual(second.outputArtifactId, first.outputArtifactId);
+  assert.equal(back.metadata.cacheHitFrom, first.id);
+  assert.equal(back.outputArtifactId, first.outputArtifactId);
+  const scaled = await prepare(1, 1.5);
+  assert.notEqual(scaled.cacheKey, first.cacheKey);
+  assert.notEqual(scaled.outputArtifactId, first.outputArtifactId);
+  const hit = await prepare(1, 1.5);
+  assert.equal(hit.metadata.cacheHitFrom, scaled.id);
+  assert.equal(hit.outputArtifactId, scaled.outputArtifactId);
+  assert.equal(runner.sliceCount, 3);
+
+  // Old reruns could put another plate's output under the original key.
+  store.repositories.sliceVariants.update({ ...second, metadata: { scale: second.metadata.scale } });
+  assert.equal((await prepare(2, 1)).metadata.cacheHitFrom, undefined);
+  assert.equal(runner.sliceCount, 4);
 });
 
 test("a single-plate model still slices with no plate argument at all", async () => {

@@ -1079,6 +1079,32 @@
    параметров выстроены по одной левой границе, а не съезжают под номер. */
 .sch-row { display: flex; align-items: flex-start; gap: 10px; }
 .sch-row-main { flex: 1; min-width: 0; }
+#scheduler-body { overflow-wrap: anywhere; min-width: 0; }
+#scheduler-body :is(.slice-panel, .slice-item, .sch-lane, .sch-edit > *, .slice-grid > *) { min-width: 0; }
+#scheduler-body :is(.upload-chip, .btn, .slice-tag) { white-space: normal; max-width: 100%; }
+#scheduler-body .slice-panel-head { flex-wrap: wrap; }
+.sch-row .slice-name { text-align: left; font-weight: 700; font-size: 15px; }
+.sch-pin { font-size: 13px; color: var(--ink); }
+.sch-next, .sch-tools, .sch-row .slice-warn {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  font-size: 13px; line-height: 1.45;
+}
+.sch-next, .sch-tools, .sch-row .slice-warn, .sch-comparison { margin-top: 10px; }
+.sch-row .slice-warn .btn, .sch-next .btn { margin-left: auto; }
+.sch-row .mx-reason { display: block; overflow: visible; font-size: 14px; line-height: 1.45; }
+.sch-history, .sch-placements { margin: 8px 0; padding-left: 18px; font-size: 13px; line-height: 1.6; }
+.sch-history { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+.sch-stale, .sch-edit .slice-hint, .sch-edit .sch-check { grid-column: 1 / -1; }
+.sch-edit .sch-check { flex-wrap: wrap; }
+.sch-comparison .mx-card, .sch-comparison .mx-group { overflow-wrap: anywhere; }
+.sch-row .sch-edit input:not([type="checkbox"]), .sch-row .sch-edit select { width: 100%; min-width: 0; }
+.sch-seg summary { cursor: pointer; }
+@media (max-width: 560px) {
+  .sch-row { gap: 6px; padding: 10px; }
+  .sch-tools { gap: 6px; }
+  .sch-row .slice-warn .btn, .sch-next .btn { margin-left: 0; }
+  .sch-row .sch-tools .row-actions { margin-left: 0; }
+}
 .sch-ord {
   flex: none;
   display: inline-flex; align-items: center; justify-content: center;
@@ -1167,34 +1193,23 @@
    вердиктов. */
 .sch-matrix .sch-cell-task { color: var(--ink); font-weight: 600; white-space: normal; min-width: 200px; }
 
-/* Матрица на телефоне и планшете. Сводить её в карточки нельзя — смысл
-   таблицы именно в сравнении «одно задание × все принтеры», — поэтому
-   прокручивается сама таблица (страница по-прежнему неподвижна), а колонка
-   с заданием прилипает к левому краю: при любом сдвиге видно, о какой строке
-   идёт речь. Тень справа от колонки показывает, что за ней ещё есть данные. */
-/* Порог шире телефонного: на планшете 768 px четыре принтера в строку тоже не
-   помещаются, и прилипшая колонка нужна ровно так же. */
+/* В узкой колонке подпись принтера переезжает к его причинам. */
 @media (max-width: 1000px) {
-  .sch-matrix th:first-child,
-  .sch-matrix .sch-cell-task {
-    position: sticky;
-    left: 0;
-    z-index: 1;
-    /* Прилипшая ячейка обязана быть непрозрачной, иначе сквозь неё
-       просвечивают уезжающие колонки. Тон — панель поверх карточки. */
-    background: color-mix(in srgb, var(--card-edge) 12%, var(--card-bot));
-    box-shadow: 6px 0 8px -8px rgb(0 0 0 / 55%);
+  .sch-matrix, .sch-matrix tbody, .sch-matrix tr:not([hidden]), .sch-matrix th, .sch-matrix td {
+    display: block;
+    white-space: normal;
+    padding-inline: 0;
   }
-  .sch-matrix tbody tr:hover .sch-cell-task {
-    background: color-mix(in srgb, var(--card-edge) 26%, var(--card-bot));
+  .sch-matrix thead { display: none; }
+  .sch-matrix .mx-td::before {
+    content: attr(data-printer);
+    display: block;
+    margin-bottom: 8px;
+    font-weight: 600;
   }
-}
-
-/* На телефоне колонка задания ужимается, чтобы рядом с ней помещался хотя бы
-   один вердикт: иначе прилипшая колонка занимала бы весь экран. */
-@media (max-width: 560px) {
-  .sch-matrix .sch-cell-task { min-width: 130px; max-width: 46vw; }
-  .sch-matrix th, .sch-matrix td { padding: 8px 10px; }
+  .sch-matrix .mx-cell { min-width: 0; max-width: none; }
+  .sch-matrix .mx-reason { display: block; }
+  .sch-matrix .mx-detail > td { padding-inline: 0; }
 }
 
 .sch-lanes {

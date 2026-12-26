@@ -35,6 +35,7 @@ export interface TaskDetail {
   artifact: Artifact | null;
   analyses: ArtifactAnalysis[];
   queueEntry: QueueEntry | null;
+  queueRank?: number | null;
   assignments: Assignment[];
   dispatchAttempts: DispatchAttempt[];
   printRuns: PrintRun[];
@@ -132,6 +133,7 @@ export class QueueQueries {
       analyses,
       fileInfo: taskFileInfo(task, artifact, analyses.at(-1) ?? null),
       queueEntry: repos.queue.findByTaskId(id),
+      queueRank: (repos.queue.listOpen().findIndex((entry) => entry.taskId === id) + 1) || null,
       assignments,
       dispatchAttempts: assignments.flatMap((a) => repos.dispatchAttempts.listByAssignment(a.id)),
       printRuns: repos.printRuns.listByTask(id),

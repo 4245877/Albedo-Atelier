@@ -53,6 +53,7 @@ export function buildSchedulerPrinters(deps: SchedulerPrintersDeps): SchedulerPr
       // the model catalogue on Bambu, else what the operator declared. The
       // scheduler falls back to the approved machine profile when it is unknown.
       buildVolume: view.buildVolume ?? null,
+      buildVolumeSource: view.buildVolumeSource,
       online: view.online,
       status: view.status,
       remoteStartSupported: view.remoteStartSupported,

@@ -6,6 +6,7 @@ import type {
   CompatibilityResult,
   Dimensions
 } from "../../domain/scheduling/compatibility";
+import type { SpecSource } from "../../domain/printers/specs";
 import type { PrinterFault } from "../../domain/printers/types";
 import type { OperatorAvailability } from "../../domain/operations/schedule";
 import type { ManualOperation } from "../../domain/operations/types";
@@ -33,6 +34,7 @@ export interface SchedulerPrinterRef {
   nozzleMm: number | null;
   /** Build volume in mm from config; null when not configured. */
   buildVolume: Dimensions | null;
+  buildVolumeSource?: SpecSource;
   online: boolean;
   status: CompatibilityPrinterInput["status"];
   remoteStartSupported: boolean;
@@ -219,6 +221,8 @@ export interface TimelineSegment {
   taskId?: string;
   operationId?: string;
   operationType?: string;
+  unknownCause?: ReleaseSegment["unknownCause"];
+  operationCreatedAtMs?: number;
   /** True for anything that is an estimate rather than a computed placement. */
   approximate?: boolean;
 }
@@ -264,11 +268,21 @@ export interface PlanDetail {
 export interface CompatibilityRow {
   taskId: string;
   title: string;
-  results: CompatibilityResult[];
+  results: (CompatibilityResult & {
+    profileVolume: Dimensions | null;
+    volumeFromSlice: boolean;
+  })[];
 }
 
 export interface CompatibilityMatrix {
-  printers: { id: string; name: string; jobsSupported: boolean }[];
+  printers: (Pick<SchedulerPrinterRef, "id" | "name" | "online" | "buildVolume" | "buildVolumeSource" | "protocol"> & {
+    jobsSupported: boolean;
+    lastCycle: { state: string; updatedAt: string } | null;
+  })[];
+  operations: (Pick<ManualOperation, "id" | "printerId" | "type" | "state" | "createdAt" | "blocking" | "bedCycleId" | "reason"> & {
+    label: string;
+    cycle: "current" | "previous" | "unknown" | "none";
+  })[];
   rows: CompatibilityRow[];
 }
 
@@ -281,6 +295,8 @@ export interface NightCandidatesReport {
     printerId: string;
     bufferedEtaSeconds: number | null;
     preliminary: boolean;
+    canStartNow: boolean;
+    startBlockers: string[];
   }[];
   rejected: { taskId: string; title: string; printerId: string; reasons: string[] }[];
 }

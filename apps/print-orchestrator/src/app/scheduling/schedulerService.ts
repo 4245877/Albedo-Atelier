@@ -66,8 +66,8 @@ export class SchedulerService {
     const ctx = new SchedulerContext(store, listPrinters, config);
     this.evidence = new EvidenceResolver(ctx);
     this.planning = new PlanningService(ctx, this.evidence);
-    this.night = new NightQueries(ctx, this.evidence);
     this.eligibilityQueries = new EligibilityQueries(ctx, this.evidence);
+    this.night = new NightQueries(ctx, this.evidence, this.eligibilityQueries);
   }
 
   // ── Compatibility matrix (EvidenceResolver) ──────────────────────────────────

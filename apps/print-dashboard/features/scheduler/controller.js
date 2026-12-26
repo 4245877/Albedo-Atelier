@@ -19,11 +19,14 @@ import { inputToIso } from "../../shared/format.js";
 import { $, esc, toast } from "../../util.js";
 import { createSnapshot, isSnapshotStale, paramsPayload } from "./editSnapshot.js";
 import { icon } from "../../shared/icons.js";
+import { startNewPrintFrom } from "../newprint/controller.js";
 import {
   addTaskHtml,
   compatibilityHtml,
   errorBanner,
+  lastBedAge,
   nightHtml,
+  operationsHtml,
   planHtml,
   queueHtml
 } from "./view.js";
@@ -40,12 +43,15 @@ const state = {
      не в DOM: опрос перерисовывает разметку каждые 8 с, и раскрытая строка
      иначе схлопывалась бы прямо во время чтения. */
   expandedMatrix: new Set(),
+  comparisons: new Set(),
   loaded: false,
   /* Ошибка последнего опроса — показывается ОТДЕЛЬНО от данных (баннер), а не
      затирает уже загруженное. Сбрасывается следующим успешным опросом. */
   error: null
 };
 let wired = false;
+let readLaunch;
+let previousInputs;
 /* Защита мутаций: повторное нажатие с тем же ключом игнорируется, пока
    предыдущая операция ещё в полёте (см. shared/inflight.js). */
 const mutations = createInflightGuard();
@@ -61,39 +67,38 @@ const editSnapshots = new Map();
    устаревший ответ, пришедший позже нового, отбрасывается и не трогает UI. */
 const poller = createPoller({
   run: (signal) => isSectionVisible("scheduler") ? fetchAll(signal) : Promise.resolve(null),
-  apply: (out, context) => { if (out) applyAll(out, context); },
+  apply: (out) => { if (out) applyAll(out); },
   onError: (err) => onLoadError(err),
   intervalMs: POLL_MS,
-  immediate: true,
-  // Автоматические тики — «фоновые»: не рушат открытую форму (см. applyAll).
-  pollContext: { fromPoll: true }
+  immediate: true
 });
 
-export function setupScheduler() {
+export function setupScheduler(readiness) {
+  readLaunch = readiness;
+  previousInputs = null;
   const body = $("#scheduler-body");
   if (!body) return;
   body.innerHTML = `<div class="slice-loading">Загрузка планировщика…</div>`;
   if (!wired) {
     wireDelegates();
     subscribePrintChanges(["tasks", "printers", "operations", "slicing"], () => {
-      if (isSectionVisible("scheduler")) void poller.refresh({ fromPoll: true });
+      if (isSectionVisible("scheduler")) void poller.refresh();
     });
     document.addEventListener("work-section-open", (e) => {
-      if (e.detail?.id === "scheduler") void poller.refresh({ fromPoll: true });
+      if (e.detail?.id === "scheduler") void poller.refresh();
     });
     // Уход со страницы должен снять таймер и оборвать активный запрос.
     window.addEventListener("pagehide", () => poller.stop());
-    window.addEventListener("pageshow", (e) => { if (e.persisted) poller.start({ fromPoll: true }); });
+    window.addEventListener("pageshow", (e) => { if (e.persisted) poller.start(); });
     // Удаление файла в разделе загрузок могло отменить задание ЗДЕСЬ (каскад).
     // Перечитываем сразу, чтобы очередь не показывала строку, которой уже нет,
     // до следующего фонового опроса.
     document.addEventListener("artifact-deleted", (e) => {
-      if (e.detail?.cancelledTasks?.length) poller.refresh({ fromPoll: false });
+      if (e.detail?.cancelledTasks?.length) poller.refresh();
     });
     wired = true;
   }
-  // Первичная загрузка — не «фоновая»: снимок форм неактуален, можно рендерить.
-  poller.start({ fromPoll: false });
+  poller.start();
 }
 
 /*
@@ -117,7 +122,7 @@ async function fetchAll(signal) {
   const out = { errors: [] };
   if (queueR.status === "fulfilled") out.queue = queueR.value.queue || [];
   else out.errors.push(queueR.reason);
-  if (matrixR.status === "fulfilled") out.matrix = { printers: matrixR.value.printers || [], rows: matrixR.value.rows || [] };
+  if (matrixR.status === "fulfilled") out.matrix = { printers: matrixR.value.printers || [], rows: matrixR.value.rows || [], operations: matrixR.value.operations || [] };
   else out.errors.push(matrixR.reason);
   if (plansR.status === "fulfilled") out.plans = plansR.value.plans || [];
   else out.errors.push(plansR.reason);
@@ -128,17 +133,19 @@ async function fetchAll(signal) {
   // Freshest live plan — детали только если список планов удалось получить.
   if (out.plans !== undefined) {
     const latest = pickLatestPlan(out.plans);
-    if (!latest) {
-      out.plan = null;
-    } else {
+    const active = out.plans.find((p) => p.state === "ACTIVE" && p.id !== latest?.id);
+    const detail = async (plan) => {
+      if (!plan) return null;
       try {
-        out.plan = await apiGet(`/api/print/scheduler/plans/${latest.id}`, { signal });
+        const data = await apiGet(`/api/print/scheduler/plans/${encodeURIComponent(plan.id)}`, { signal });
+        return data.plan?.id === plan.id && data.plan.state === plan.state ? data : null;
       } catch (err) {
         if (err?.name === "AbortError") throw err;
-        out.plan = null;
         out.errors.push(err);
+        return null;
       }
-    }
+    };
+    [out.plan, out.activePlan] = await Promise.all([detail(latest), detail(active)]);
   }
 
   const gotAnything =
@@ -158,22 +165,21 @@ export function mergeSchedulerState(prev, out) {
     matrix: out.matrix !== undefined ? out.matrix : prev.matrix,
     plans: out.plans !== undefined ? out.plans : prev.plans,
     plan: "plan" in out ? out.plan : prev.plan,
+    activePlan: "activePlan" in out ? out.activePlan : prev.activePlan,
     night: out.night !== undefined ? out.night : prev.night,
     loaded: true,
     error: out.errors && out.errors.length ? out.errors[0]?.message || "часть данных недоступна" : null
   };
 }
 
-function applyAll(out, context = {}) {
+function applyAll(out) {
   Object.assign(state, mergeSchedulerState(state, out));
-  // Фоновый опрос не должен рушить наполовину заполненную форму: только тогда
-  // пропускаем перерисовку (состояние уже обновлено), помечая формы устаревшими.
-  if (!(context.fromPoll && isEditing())) {
-    editSnapshots.clear();
-    render();
-  } else {
-    markStaleForms();
+  state.readiness = readLaunch?.();
+  const ids = new Set(state.queue.map((r) => r.task.id));
+  for (const store of [editSnapshots, state.comparisons, state.expandedMatrix]) {
+    for (const key of store.keys()) if (!ids.has(key)) store.delete(key);
   }
+  render();
 }
 
 function onLoadError(err) {
@@ -195,33 +201,83 @@ function pickLatestPlan(plans) {
     ?? plans.find((p) => p.state === "ACTIVE");
 }
 
-/** True while the operator is mid-edit — an open params editor or focus in a section input. */
-function isEditing() {
-  const body = $("#scheduler-body");
-  if (!body) return false;
-  if (body.querySelector('[data-sch-form="params"]:not([hidden])')) return true;
-  const active = document.activeElement;
-  return Boolean(active && body.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName));
-}
-
-/* ── Отрисовка (разметка — view.js) ─────────────────────────── */
-
-function render() {
+// Native details, the two comparison views and form snapshots are independent.
+// Preserve controls by task ID, never by row index (the queue can move).
+function render(force = false) {
   const body = $("#scheduler-body");
   if (!body) return;
-  body.innerHTML = [
+  // Skip building the whole history and both comparisons on a quiet poll.
+  // Local disclosure buttons already update the DOM. Relative bed ages can
+  // change independently of the API, and a reason can change without a version.
+  const inputs = JSON.stringify([
+    state.queue, state.matrix, state.matrix.printers.map(lastBedAge), state.readiness,
+    state.plan, state.activePlan, state.plans.find((p) => p.state === "ACTIVE"), state.night, state.error
+  ]);
+  if (!force && inputs === previousInputs) return;
+  const html = [
     errorBanner(state),
     queueHtml(state),
     addTaskHtml(),
-    compatibilityHtml(state),
+    state.matrix.rows.length > 1 ? `<details class="slice-fold" data-fold="matrix">
+      <summary>Сравнить несколько заданий · ${state.matrix.rows.length}</summary>${compatibilityHtml(state)}</details>` : "",
     planHtml(state),
+    operationsHtml(state),
     nightHtml(state)
   ].join("");
+  const next = document.createElement("template");
+  next.innerHTML = html;
+  const tree = next.content;
+  const { scrollX, scrollY } = window;
+  const focused = body.contains(document.activeElement) ? document.activeElement : null;
+  const action = focused?.dataset.schAction;
+  const control = ["data-sch-action", "data-act", "data-goto"].find((key) => focused?.hasAttribute(key));
+  const taskId = focused?.closest("[data-task]")?.dataset.task;
+  const fold = focused?.closest("[data-fold]")?.dataset.fold;
+  const matrix = body.querySelector(".sch-matrix-wrap");
+  const scrollLeft = matrix?.scrollLeft;
+  for (const item of body.querySelectorAll("details[open][data-fold]")) {
+    const target = tree.querySelector(`[data-fold="${CSS.escape(item.dataset.fold)}"]`);
+    if (target) target.open = true;
+  }
+  const add = body.querySelector('[data-sch-form="add"]');
+  if (add) tree.querySelector('[data-sch-form="add"]').replaceWith(add);
+  for (const id of editSnapshots.keys()) {
+    const row = `.sch-row[data-task="${CSS.escape(id)}"]`;
+    const editor = body.querySelector(row + " .sch-edit");
+    const target = tree.querySelector(row);
+    if (!editor || !target) continue;
+    target.querySelector(".sch-edit").replaceWith(editor);
+    target.querySelectorAll('[data-sch-action="toggle-edit"]').forEach((btn) => btn.setAttribute("aria-expanded", "true"));
+  }
+  body.replaceChildren(tree);
+  previousInputs = inputs;
+  markStaleForms();
+  if (focused) {
+    let target = focused.isConnected ? focused : null;
+    if (!target && focused.matches("summary") && fold) {
+      target = body.querySelector(`[data-fold="${CSS.escape(fold)}"] > summary`);
+    } else if (!target && action === "cell") {
+      target = body.querySelector(`[data-mx-row="${CSS.escape(taskId)}"] [data-printer="${CSS.escape(focused.closest("td").dataset.printer)}"] button`);
+    } else if (!target && control) {
+      const row = taskId ? `.sch-row[data-task="${CSS.escape(taskId)}"] ` : "";
+      const scope = fold ? `[data-fold="${CSS.escape(fold)}"] ` : row;
+      target = body.querySelector(`${scope}[${control}="${CSS.escape(focused.getAttribute(control))}"]`);
+    }
+    target?.focus({ preventScroll: true });
+  }
+  if (scrollLeft) body.querySelector(".sch-matrix-wrap")?.scrollTo(scrollLeft, 0);
+  window.scrollTo({ left: scrollX, top: scrollY, behavior: "instant" });
 }
 
 /* ── Действия (делегированные) ──────────────────────────────── */
 
 function wireDelegates() {
+  // A separate job must never inherit another file from sessionStorage.
+  $("#scheduler-body").addEventListener("click", (e) => {
+    if (e.target.closest('.sch-row [data-goto="newprint"], .mx-detail [data-goto="newprint"]')) {
+      startNewPrintFrom({});
+    }
+  });
   document.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-sch-action]");
     if (!btn || btn.disabled) return;
@@ -247,10 +303,17 @@ function wireDelegates() {
       return;
     }
 
-    if (action === "toggle-edit") {
+    if (action === "compare") {
+      const compare = rowEl.querySelector(".sch-comparison");
+      compare.hidden = !compare.hidden;
+      if (compare.hidden) state.comparisons.delete(taskId);
+      else state.comparisons.add(taskId);
+      btn.setAttribute("aria-expanded", String(!compare.hidden));
+    } else if (action === "toggle-edit") {
       const form = rowEl?.querySelector('[data-sch-form="params"]');
       if (form) {
         form.hidden = !form.hidden;
+        rowEl.querySelectorAll('[data-sch-action="toggle-edit"]').forEach((b) => b.setAttribute("aria-expanded", String(!form.hidden)));
         if (!form.hidden && taskId) {
           // Opening the editor freezes the edit snapshot for this task.
           // Polling may have advanced state while another form kept this DOM open.
@@ -259,12 +322,12 @@ function wireDelegates() {
           }));
         } else if (form.hidden && taskId) {
           editSnapshots.delete(taskId);
+          render(true);
         }
       }
     } else if (action === "reload-form") {
-      // Operator chose to re-read a stale form: re-render mints new snapshots.
-      editSnapshots.clear();
-      render();
+      editSnapshots.delete(taskId);
+      render(true);
     } else if (action === "up" || action === "down") {
       void moveTask(taskId, action, btn);
     } else if (action === "build-plan") {
@@ -301,7 +364,7 @@ function wireDelegates() {
       if (d.material) payload.material = d.material;
       if (d.priority) payload.priority = Number(d.priority);
       if (d.deadline) payload.deadline = inputToIso(d.deadline);
-      void run("add-task", () => apiPost("/api/print/scheduler/queue", payload), "Задание принято в очередь — я позабочусь о нём, Владыка", submitBtn);
+      void run("add-task", async () => { await apiPost("/api/print/scheduler/queue", payload); form.reset(); }, "Задание принято в очередь — я позабочусь о нём, Владыка", submitBtn);
     } else if (kind === "params") {
       const rowEl = form.closest("[data-task]");
       const taskId = rowEl?.dataset.task;
@@ -332,6 +395,7 @@ async function saveParams(taskId, form, d, submitBtn) {
     try {
       await apiPost(`/api/print/scheduler/tasks/${taskId}/params`, payload);
       editSnapshots.delete(taskId);
+      previousInputs = null;
       toast("Параметры сохранены в точности, как вы повелели", "toast-ok");
     } catch (err) {
       const conflict = err.code === "VERSION_CONFLICT";
@@ -341,14 +405,17 @@ async function saveParams(taskId, form, d, submitBtn) {
           : `Простите, Владыка — сохранить не удалось: ${err.message || "причина неизвестна"}`),
         "toast-danger"
       );
-      editSnapshots.delete(taskId);
+      if (conflict) {
+        editSnapshots.delete(taskId);
+        previousInputs = null;
+      }
     } finally {
       // Кнопка обязательно возвращается в рабочее состояние — в т.ч. при ошибке.
       if (submitBtn) submitBtn.disabled = false;
     }
   });
   // Внеочередное обновление раздела — но не для проигнорированного дубля.
-  if (!skipped) poller.refresh({ fromPoll: false });
+  if (!skipped) poller.refresh();
 }
 
 /**
@@ -417,5 +484,5 @@ async function run(key, fn, okMsg, btn) {
       if (btn) btn.disabled = false;
     }
   });
-  if (!skipped) poller.refresh({ fromPoll: false });
+  if (!skipped) poller.refresh();
 }

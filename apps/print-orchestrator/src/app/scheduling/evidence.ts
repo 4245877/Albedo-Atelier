@@ -37,8 +37,8 @@ export interface ResolvedEvidence {
   file: string | null;
   evidence: CompatibilityEvidence;
   buildVolume: Dimensions | null;
-  needsSlicing: boolean;
-  gcodeReady: boolean;
+  profileVolume: Dimensions | null;
+  volumeFromSlice: boolean;
   /** The rows behind the evidence, so the dispatch layer re-reads nothing. */
   artifact: Artifact | null;
   analysis: ArtifactAnalysis | null;
@@ -62,18 +62,53 @@ export class EvidenceResolver {
   compatibilityMatrix(): CompatibilityMatrix {
     const printers = this.ctx.listPrinters();
     const tasks = this.schedulableTasks();
+    const repos = this.ctx.store.repositories;
+    const open = repos.manualOperations.listOpen();
+    // Reading the operations endpoint refreshes readiness. This projection
+    // needs only the persisted rows, including failed operations.
+    const latest = new Map([...new Set([...printers.map((p) => p.id), ...open.map((op) => op.printerId)])]
+      .map((id) => [id, repos.bedCycles.latestByPrinter(id)] as const));
+    const previous = new Set<string>();
+    const linked = new Set(open.filter((op) => op.bedCycleId).map((op) => op.printerId));
+    for (const printerId of linked) {
+      const bed = latest.get(printerId);
+      let id = bed?.metadata.supersedes;
+      while (typeof id === "string" && !previous.has(id)) {
+        const prev = repos.bedCycles.getById(id);
+        if (!prev || prev.printerId !== bed?.printerId) break;
+        previous.add(id);
+        id = prev.metadata.supersedes;
+      }
+    }
     return {
-      printers: printers.map((p) => ({ id: p.id, name: p.name, jobsSupported: p.jobsSupported !== false })),
+      printers: printers.map(({ id, name, online, jobsSupported, buildVolume, buildVolumeSource, protocol }) => {
+        const last = latest.get(id);
+        return { id, name, online, jobsSupported: jobsSupported !== false, buildVolume, buildVolumeSource, protocol,
+          lastCycle: last ? { state: last.state, updatedAt: last.updatedAt } : null };
+      }),
+      operations: open.map(({ id, printerId, type, state, createdAt, blocking, bedCycleId, reason }) => ({
+        id, printerId, type, state, createdAt, blocking, bedCycleId, reason,
+        label: OPERATION_LABELS[type],
+        cycle: !bedCycleId ? "none" : latest.get(printerId)?.id === bedCycleId ? "current"
+          : previous.has(bedCycleId) ? "previous" : "unknown"
+      })),
       rows: tasks.map((task) => ({
         taskId: task.id,
         title: task.title,
-        results: printers.map((printer) => this.evaluate(task, printer))
+        results: printers.map((printer) => {
+          const resolved = this.resolveEvidence(task, printer);
+          return {
+            ...this.evaluate(task, printer, resolved),
+            profileVolume: resolved.profileVolume,
+            volumeFromSlice: resolved.volumeFromSlice
+          };
+        })
       }))
     };
   }
 
-  evaluate(task: PrintTask, printer: SchedulerPrinterRef): CompatibilityResult {
-    const { taskInput, evidence, buildVolume } = this.resolveEvidence(task, printer);
+  evaluate(task: PrintTask, printer: SchedulerPrinterRef, resolved = this.resolveEvidence(task, printer)): CompatibilityResult {
+    const { taskInput, evidence, buildVolume } = resolved;
     return evaluateCompatibility(
       taskInput,
       this.printerInputFor(printer, buildVolume),
@@ -121,7 +156,7 @@ export class EvidenceResolver {
     // file already sitting on the printer (the legacy/manual flow) has no bytes
     // to slice — treating it as un-sliced work would block every attended start
     // on a slice that can never exist. Its honesty is enforced elsewhere: with no
-    // analysis it can never satisfy `gcodeReady`, so it stays night-ineligible.
+    // analysis it can never pass dispatch preflight, so it stays night-ineligible.
     // Source/output analysis for dimensions/nozzle/material when there is no slice.
     const analysis = artifact ? repos.artifactAnalyses.latestForArtifact(artifact.id) : null;
     // The analysed CONTENT decides, not the extension. `Artifact.kind` is derived
@@ -140,14 +175,6 @@ export class EvidenceResolver {
     const sliceScale = variant ? this.sliceScaleOf(variant) : null;
     const machineFields = profileSet ? this.machineFieldsOf(profileSet) : null;
     const filamentFields = profileSet ? this.filamentFieldsOf(profileSet) : null;
-    // A ready G-code file's readiness proof (the night gate uses it in place of a
-    // ready slice + approved set): the analysis finished and found no blockers.
-    const gcodeReady =
-      analysis !== null &&
-      analysis.state === "ready" &&
-      analysis.verdict !== "blocked" &&
-      analysis.blockers.length === 0;
-
     // A ready slice's own dimensions win (the slicer worked in mm on this exact
     // machine); otherwise the source analysis, whose unit may be unproven — in
     // which case an operator's scale confirmation for THESE bytes is what makes
@@ -240,8 +267,8 @@ export class EvidenceResolver {
       file: fileInfo.path,
       evidence,
       buildVolume,
-      needsSlicing,
-      gcodeReady,
+      profileVolume: profileDerived,
+      volumeFromSlice: sliceBed !== null,
       artifact,
       analysis,
       variant,

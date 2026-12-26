@@ -241,7 +241,7 @@ const WORK_SETUP = {
   history: () => import("./features/history/controller.js").then((m) => m.setupHistory()),
   uploads: () => import("./features/uploads/controller.js").then((m) => m.setupUploads()),
   slicing: () => import("./features/slicing/controller.js").then((m) => m.setupSlicing()),
-  scheduler: () => import("./features/scheduler/controller.js").then((m) => m.setupScheduler()),
+  scheduler: () => import("./features/scheduler/controller.js").then((m) => m.setupScheduler(() => backendReachable ? state?.launchReadiness : null)),
   operations: () => import("./features/operations/controller.js").then((m) => m.setupOperations()),
   hardware: () => import("./features/printers/controller.js").then((m) => m.setupPrinterConfig()),
   // Правила автоматизаций рисуются из общего payload доски; у автоочереди —

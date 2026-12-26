@@ -28,6 +28,8 @@ test("createTask with a printer is QUEUED/WAITING; without one it parks in NEEDS
   const review = service.createTask({ title: "Base" });
   assert.equal(review.task.state, "NEEDS_REVIEW");
   assert.equal(review.queueEntry?.state, "HELD");
+  assert.equal(service.getTaskDetail(ready.task.id).queueRank, 1);
+  assert.equal(service.getTaskDetail(review.task.id).queueRank, 2);
   assert.equal(review.task.reason, "не задан принтер");
 
   // Legacy projection renders both in the old dashboard shape.

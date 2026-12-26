@@ -17,20 +17,7 @@ import { esc } from "../../util.js";
 import { chip } from "../../shared/chips.js";
 import { fmtBytes, fmtDuration } from "../../shared/format.js";
 import { icon } from "../../shared/icons.js";
-import { missingFileHtml } from "../../shared/taskFile.js";
-
-const TASK_STATE = {
-  DRAFT: "черновик",
-  NEEDS_REVIEW: "нужна проверка",
-  QUEUED: "в очереди",
-  PLANNED: "запланировано",
-  ASSIGNED: "назначено принтеру",
-  DISPATCHING: "отправляется",
-  PRINTING: "печатается",
-  COMPLETED: "напечатано",
-  CANCELLED: "отменено",
-  FAILED: "сбой"
-};
+import { missingFileHtml, TASK_STATE } from "../../shared/taskFile.js";
 
 const RUN_STATE = {
   PENDING: "команда отправлена",
@@ -210,7 +197,7 @@ function queueStep(d) {
   return step(
     "Очередь",
     e.state,
-    [kv("Позиция", e.position), kv("Поставлено", fmtTime(e.enqueuedAt))],
+    [kv("Место в очереди", d.queueRank), kv("Поставлено", fmtTime(e.enqueuedAt))],
     e.state === "WAITING" ? "ok" : "mute"
   );
 }

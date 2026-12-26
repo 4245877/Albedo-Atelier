@@ -31,6 +31,8 @@ test("Зал, новая печать и планировщик показыва
       [scheduler + "/compatibility"]: { printers, rows: [{ taskId: task.id, title: task.title,
         results: printers.map((p) => ({ printerId: p.id, verdict: "blocked", blockers: [{ code: "no_file", message: reason }] })) }] },
       [scheduler + "/plans"]: { plans: [draft, { id: "a", state: "ACTIVE", revision: 1, confirmedAt: "2026-08-14T12:00:00Z" }] },
+      [scheduler + "/plans/a"]: { plan: { id: "a", state: "ACTIVE", revision: 1, confirmedAt: "2026-08-14T12:00:00Z" },
+        assignments: [], frozen: [], staleness: { stale: false } },
       [scheduler + "/plans/d"]: proposal
     },
     async handle(req, key) {
@@ -87,6 +89,8 @@ test("Зал, новая печать и планировщик показыва
     assert.match(section, /Действующий план[\s\S]*Предложение планировщика/);
     assert.match(section, /Нет назначений и допустимых переносов/);
     assert.doesNotMatch(section, /Подтвердить план вручную|нарезан/);
+    assert.equal(await evaluate(`document.querySelectorAll('.sch-tools button:disabled').length`), 2);
+    assert.equal(await evaluate(`!!document.querySelector('.sch-matrix')`), false);
     for (const [index, pin] of ["", "k2", "k2"].entries()) {
       await wait(`!!document.querySelector('form[data-task-version="${5 + index}"]')`);
       await click('[data-sch-action="toggle-edit"]');
@@ -108,6 +112,9 @@ test("Зал, новая печать и планировщик показыва
     await wait(`document.querySelector('.sch-stale-plan')?.innerText.includes('изменилась очередь')`);
     assert.deepEqual(writes.at(-1), { key: scheduler + "/plans/d/confirm", body: { expectedVersion: 7 } });
     assert.equal(await evaluate(`!!document.querySelector('[data-sch-action="confirm"]')`), false);
+    await click('.sch-row [data-goto="newprint"]');
+    await wait(`!document.querySelector("#newprint").hidden && !!document.querySelector('[data-np-action="pick-file"]')`);
+    assert.equal(await evaluate(`JSON.parse(sessionStorage.getItem("albedo-newprint")).artifactId`), null);
     assert.ok(!mock.requests.some((r) => r.method === "POST" && /launch|start|\/pin$|\/unpin$/.test(r.path)));
     assert.deepEqual(cdp.exceptions, []);
   } finally {
@@ -116,3 +123,130 @@ test("Зал, новая печать и планировщик показыва
     await mock.close();
   }
 });
+
+for (const [width, height] of [[1440, 900], [390, 844]]) {
+test(`планировщик ${width}×${height} сохраняет раскрытия, позицию и редактор при штатном опросе`,
+  { skip: version ? false : `no CDP browser at ${CDP_URL}` }, async () => {
+  const task = { id: "row1", title: "Зажим", state: "QUEUED", version: 4, priority: 1, pinnedPrinterId: "k2" };
+  const other = { ...task, id: "row2", title: "Корпус", pinnedPrinterId: null };
+  const queue = [task, other].map((t, i) => ({ task: t, entry: { version: 1, position: (i + 1) * 10 },
+    fileInfo: { kind: "executable" } }));
+  const printers = [
+    { id: "k2", name: "Creality K2", online: true, jobsSupported: true, protocol: "moonraker",
+      buildVolume: { x: 274, y: 299.5, z: 280 }, buildVolumeSource: "printer" },
+    { id: "x", name: "Kobra X", online: false, jobsSupported: false,
+      lastCycle: { state: "RUNNING", updatedAt: "2026-11-01T10:00:00Z" } }
+  ];
+  const blocker = { code: "material_mismatch", message: "Требуется PLA" };
+  const rows = queue.map(({ task: t }) => ({ taskId: t.id, title: t.title, results: [
+    { printerId: "k2", verdict: "blocked", blockers: [blocker], reviews: [{ message: "Проверить размер" }],
+      profileVolume: { x: 260, y: 260, z: 260 } },
+    { printerId: "x", verdict: "blocked", blockers: [{ code: "monitoring_only", message: "Только наблюдение" }] }
+  ] }));
+  const operations = Array.from({ length: 85 }, (_, i) => ({ id: "request-" + i, printerId: "x",
+    label: "Снять модель", type: "PART_REMOVAL", state: "PENDING", blocking: i > 0,
+    cycle: i === 84 ? "current" : "previous", bedCycleId: "cycle-" + i, createdAt: "2026-11-01T10:00:00Z" }));
+  const mock = await startMockServer({ api: {
+    [scheduler + "/queue"]: { queue },
+    [scheduler + "/compatibility"]: { printers, rows, operations },
+    [scheduler + "/night"]: { window: "21:30 – 07:30", candidates: [],
+      rejected: printers.map((p) => ({ taskId: task.id, title: task.title, printerId: p.id, reasons: ["Нет разрешения"] })) }
+  } });
+  const tab = await openTab("about:blank");
+  const cdp = await connect(tab.webSocketDebuggerUrl);
+  const read = async (expression) => {
+    const reply = await cdp.send("Runtime.evaluate", { expression, returnByValue: true });
+    assert.equal(reply.exceptionDetails, undefined, expression);
+    return reply.result.value;
+  };
+  const wait = async (condition) => {
+    const deadline = Date.now() + 24000;
+    while (Date.now() < deadline) {
+      if (await read(condition)) return;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    assert.fail(`Timeout: ${condition} ${cdp.exceptions.join(", ")}`);
+  };
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: 'localStorage.setItem("albedo-mode","works");localStorage.setItem("albedo-work","scheduler");'
+    });
+    await cdp.send("Page.navigate", { url: mock.url });
+    await wait(`document.querySelectorAll(".sch-row").length === 2`);
+    const polls = `performance.getEntriesByType('resource').filter(r => r.name.endsWith('/scheduler/compatibility')).length`;
+    await read(`(() => {
+      const root = document.querySelector("#scheduler-body");
+      window.initialRow = root.querySelector(".sch-row");
+      for (const sel of ['[data-sch-action="compare"]', '[data-sch-action="toggle-edit"]',
+        '[data-fold="matrix"] > summary', '.mx-cell', '[data-fold="night"] > summary',
+        '[data-fold="night-row1"] > summary', '[data-fold="add"] > summary', '[data-fold$="-previous"] > summary']) {
+        root.querySelector(sel).click();
+      }
+      root.querySelector('input[name=title]').value = 'Черновик';
+      const field = root.querySelector('input[name=priority]');
+      field.value = "17";
+      field.focus({preventScroll:true});
+      window.scrollTo({top:340, behavior:"instant"});
+    })()`);
+    const inspect = () => read(`(() => {
+      const root = document.querySelector("#scheduler-body");
+      return {
+        scroll: scrollY, focus: document.activeElement.name, value: document.activeElement.value,
+        task: document.activeElement.closest('.sch-row')?.dataset.task,
+        draft: root.querySelector('input[name=title]').value,
+        open: Array.from(root.querySelectorAll("details[open]"), (d) => d.dataset.fold).sort(),
+        aria: Array.from(root.querySelectorAll('[aria-expanded="true"]'), (b) => b.dataset.schAction),
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        history: root.querySelector('[data-fold$="-previous"] .sch-history').children.length,
+        comparison: !root.querySelector('.sch-row[data-task="row1"] .sch-comparison').hidden,
+        matrix: !root.querySelector('[data-detail="row1"]').hidden
+      };
+    })()`);
+    const start = await inspect();
+    assert.equal(start.focus, "priority");
+    assert.equal(start.value, "17");
+    assert.equal(start.scroll, 340);
+    assert.equal(start.open.length, 5);
+    assert.equal(start.history, 84);
+    assert.equal(start.overflow, false);
+    assert.ok(start.aria.includes("cell") && start.aria.includes("compare") && start.aria.includes("toggle-edit"));
+    assert.ok(start.matrix && start.comparison);
+    const cards = await read(`document.querySelector('.sch-comparison').innerText`);
+    assert.match(cards, /position_max/);
+    assert.match(cards, /260 × 260/);
+    assert.match(cards, /Нет связи[\s\S]*Последняя запись о столе/);
+    const next = await read(`initialRow.querySelector(".sch-next").innerText`);
+    assert.match(next, /Требуется PLA[\s\S]*Проверить запуск/);
+    const baseline = await read(polls);
+    await wait(`${polls} > ${baseline}`);
+    assert.deepEqual(await inspect(), start);
+    assert.equal(await read("initialRow.isConnected"), true);
+    blocker.message = "Требуется PETG";
+    await wait(`document.querySelector('.sch-row[data-task="row1"] .sch-next')?.innerText.includes("Требуется PETG")`);
+    assert.deepEqual(await inspect(), start);
+    task.version++;
+    queue.reverse();
+    rows.reverse();
+    await wait(`document.querySelector('.sch-row[data-task="row1"] .sch-next')?.innerText.includes("Требуется PETG") &&
+      !!document.querySelector('.sch-row[data-task="row1"] .sch-stale')`);
+    assert.deepEqual(await inspect(), start);
+    assert.equal(await read(`document.querySelector('.sch-row[data-task="row1"] form').dataset.taskVersion`), "4");
+    // The dashboard itself renews its monitoring lease even on an untouched tab.
+    assert.deepEqual(mock.requests.filter((r) => r.path.startsWith("/api/print/operations") ||
+      (r.method !== "GET" && r.path !== "/api/monitoring/lease")), []);
+    queue.length = 0;
+    rows.length = 0;
+    await read(`document.dispatchEvent(new CustomEvent("work-section-open", {detail:{id:"scheduler"}}))`);
+    await wait(`document.querySelector('#scheduler-body').innerText.includes("Очередь пуста")`);
+    assert.ok(await read(`!!document.querySelector('#scheduler-body [data-goto="newprint"]')`));
+    assert.deepEqual(cdp.exceptions, []);
+  } finally {
+    cdp.close();
+    await closeTab(tab.id);
+    await mock.close();
+  }
+});
+}

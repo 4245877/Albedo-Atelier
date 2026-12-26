@@ -131,16 +131,19 @@ test("starts the next ready job on its Moonraker printer and drops it from the q
   await store.stop();
 });
 
+function missingFileError(err: unknown): boolean {
+  assert.ok(err instanceof JobError);
+  assert.equal(err.message, "К заданию не прикреплён файл");
+  assert.deepEqual(err.details?.blockers, [{ code: "NO_FILE", message: err.message }]);
+  return true;
+}
+
 test("refuses a job with no print file (honest, not a fake start)", async () => {
   const store = new FarmStore(file);
   await startWithClearBed(store);
   store.addQueueJob({ title: "Base", printer: "k2" });
 
-  await assert.rejects(() => store.startNext(), (err: unknown) => {
-    assert.ok(err instanceof JobError);
-    assert.match((err as JobError).message, /не задан файл/);
-    return true;
-  });
+  await assert.rejects(() => store.startNext(), missingFileError);
   assert.equal(startCalls.length, 0);
   assert.equal(store.reads.getQueue().length, 1, "the job stays queued");
 
@@ -257,7 +260,7 @@ test("a wedged first job can be removed so the rest of the queue runs", async ()
   const next = store.addQueueJob({ title: "Chalice", printer: "k2", material: "PLA", file: "chalice.gcode" });
   await adoptOnDeviceFile(store, next.id);
 
-  await assert.rejects(() => store.startNext(), /не задан файл/);
+  await assert.rejects(() => store.startNext(), missingFileError);
 
   const removed = store.removeQueueJob(wedged.id);
   assert.equal(removed.title, "Base");

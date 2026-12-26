@@ -64,6 +64,7 @@ export function buildTimeline(input: TimelineInput): PrinterTimeline[] {
       label: s.label,
       ...(s.operationId ? { operationId: s.operationId } : {}),
       ...(s.operationType ? { operationType: s.operationType } : {}),
+      ...(s.unknownCause ? { unknownCause: s.unknownCause, operationCreatedAtMs: s.operationCreatedAtMs } : {}),
       // A stretch with no computable end is an estimate by definition; flagging
       // it here is what stops the UI drawing it as a bounded, promised block.
       ...(s.endMs === null ? { approximate: true } : {})
