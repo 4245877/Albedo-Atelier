@@ -36,6 +36,14 @@ const PROBE = `
       window.scrollBy(0, Math.round(r.bottom - (innerHeight - fromBottom)));
       return Math.round(toggle.getBoundingClientRect().bottom - (innerHeight - fromBottom));
     },
+    // Меню переставляется синхронно в обработчике scroll. Даже после
+    // изменения scrollY первый кадр с этим событием может ещё не прийти.
+    scrollBy(dy) {
+      return new Promise((resolve) => {
+        window.addEventListener("scroll", () => requestAnimationFrame(resolve), { once: true });
+        window.scrollBy(0, dy);
+      });
+    },
     open(i = -1) {
       this.at(i).toggle.click();
       return true;
@@ -169,8 +177,7 @@ test("меню «⋯» карточки принтера видно целико
 
       // ── Прокрутка: панель следует за кнопкой, а не отрывается ───
       const before = await evalValue("__menuProbe.state()");
-      await evalValue("window.scrollBy(0, 40)");
-      await wait(400);
+      await evalValue("__menuProbe.scrollBy(40)");
       const after = await evalValue("__menuProbe.state()");
       assert.equal(after.open, true, `${screen.name}: кнопка осталась на экране — меню не должно закрываться`);
       assert.ok(Math.abs((after.rect.top - after.toggle.top) - (before.rect.top - before.toggle.top)) < 2,
@@ -179,8 +186,7 @@ test("меню «⋯» карточки принтера видно целико
         `${screen.name}: после прокрутки панель вышла за экран`);
 
       // Кнопку увезло за нижний край — меню закрывается, а не висит само по себе.
-      await evalValue("window.scrollBy(0, -600)");
-      await wait(400);
+      await evalValue("__menuProbe.scrollBy(-600)");
       const gone = await evalValue("__menuProbe.state()");
       assert.equal(gone.open, false, `${screen.name}: меню обязано закрыться, когда кнопка ушла с экрана`);
       const swept = await evalValue("__menuProbe.restored()");
@@ -229,7 +235,8 @@ test("меню «⋯» карточки принтера видно целико
 
     // ── Смена размера окна при открытом меню ───────────────────
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
-    await wait(500);
+    // Обработчик resize, как и scroll, получает событие перед кадром.
+    await evalValue("new Promise(resolve => requestAnimationFrame(resolve))");
     const resized = await evalValue("__menuProbe.state()");
     if (resized.open) {
       assert.ok(resized.rect.left >= 7 && resized.rect.right <= resized.view.width - 7,
