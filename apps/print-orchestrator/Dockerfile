@@ -19,7 +19,7 @@ RUN pnpm install --prod --frozen-lockfile
 # locked application dependencies so npm, Corepack and pnpm stay in the
 # build stages. Keep these runtime layers independent of src/ and config/
 # so ordinary code changes reuse the Orca system library layer below.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime-deps
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-deps
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0

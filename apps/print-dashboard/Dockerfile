@@ -4,7 +4,10 @@
 # (SSI use-after-free). Update deliberately: bump the tag AND refresh the
 # digest together (`docker inspect --format '{{index .RepoDigests 0}}' nginx:<tag>`),
 # then re-run `nginx -t` in CI.
-FROM nginx:1.30.7-alpine-slim@sha256:e2fc266695cef82e3a686c7ed628d1f09c2a7bb5ffb2a718ae7f7c821f5583c1
+FROM nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+
+# This Alpine image still ships the BusyBox packages from before the r35 fixes.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
 
 # Build identity — same rationale as the orchestrator: without it there is no way
 # to tell whether the dashboard was updated alongside the backend, and a partial
