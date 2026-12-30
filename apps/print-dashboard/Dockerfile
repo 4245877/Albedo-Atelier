@@ -18,6 +18,7 @@ RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
 # ${ORCHESTRATOR_API_TOKEN} from the environment (see compose.yml).
 COPY nginx.conf /etc/nginx/templates/default.conf.template
 COPY index.html /usr/share/nginx/html/index.html
+COPY manifest.webmanifest apple-touch-icon.png favicon.ico favicon.png /usr/share/nginx/html/
 COPY styles /usr/share/nginx/html/styles
 # Dashboard ES modules: entry (app.js) + root modules, the shared primitives
 # (polling/inflight/format/chips), the per-feature controller/view folders and
