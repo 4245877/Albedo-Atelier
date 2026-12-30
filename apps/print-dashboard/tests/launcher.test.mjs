@@ -4,6 +4,9 @@ import test from "node:test";
 
 test("launcher icons have their declared dimensions and separate opaque maskable artwork", () => {
   const root = new URL("../", import.meta.url);
+  const html = readFileSync(new URL("index.html", root), "utf8");
+  assert.match(html, /<link\b[^>]*rel="manifest"[^>]*href="\/manifest\.webmanifest"/);
+  assert.doesNotMatch(html, /<link\b[^>]*rel="icon"[^>]*href="data:/);
   const { icons } = JSON.parse(readFileSync(new URL("manifest.webmanifest", root), "utf8"));
   for (const size of [192, 512]) {
     const files = new Set();
